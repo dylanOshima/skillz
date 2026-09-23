@@ -379,6 +379,12 @@ fn validate_config(config: &Config, cwd: &Path) -> Result<()> {
     if config.targets.is_empty() {
         bail!("targets must not be empty")
     }
+    if !matches!(config.policy.unsupported.as_str(), "error" | "warn") {
+        bail!(
+            "policy.unsupported must be \"error\" or \"warn\", got \"{}\"",
+            config.policy.unsupported
+        )
+    }
     if !cwd.join(&config.paths.source).is_dir() {
         bail!(
             "source path not found: {}",
@@ -564,6 +570,29 @@ mod tests {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n";
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.policy.unsupported, "error");
+    }
+
+    #[test]
+    fn invalid_unsupported_policy_fails_validation_naming_the_value() {
+        let tmp = tempdir().unwrap();
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: eror\n";
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        let err = validate_config(&config, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("policy.unsupported"), "{err}");
+        assert!(err.contains("eror"), "{err}");
+    }
+
+    #[test]
+    fn error_and_warn_unsupported_policies_pass_validation() {
+        let tmp = tempdir().unwrap();
+        for value in ["error", "warn"] {
+            let yaml = format!("version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: {value}\n");
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            validate_config(&config, tmp.path())
+                .unwrap_or_else(|err| panic!("{value} must stay accepted: {err}"));
+        }
     }
 
     #[test]
