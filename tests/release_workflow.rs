@@ -1,6 +1,7 @@
-//! Verifies `.github/workflows/release.yml` keeps the v1 major tag fail-closed:
-//! the suite must pass before the tag moves. Assertions run through python3 +
-//! PyYAML so the workflow is parsed as real YAML, not matched as text.
+//! Verifies `.github/workflows/release.yml` keeps distribution fail-closed:
+//! the suite must pass before the GitHub Release is published and the v1
+//! major tag moves. Assertions run through python3 + PyYAML so the workflow
+//! is parsed as real YAML, not matched as text.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,14 +40,42 @@ def moves_v1_tag(step):
     return "v1" in t and "git tag" in t
 
 
+def creates_release(step):
+    t = text(step)
+    return "gh release create" in t or "action-gh-release" in t
+
+
+def releases_pushed_tag(step):
+    # The release must attach to the pushed v* tag ($GITHUB_REF_NAME or
+    # github.ref_name), not a hardcoded tag, so /releases/latest tracks the
+    # newest version release.
+    t = text(step).lower()
+    return "github.ref_name" in t or "github_ref_name" in t
+
+
 jobs = doc.get("jobs")
 assert isinstance(jobs, dict) and jobs, "workflow declares no jobs"
 
 saw_tag_move = False
+saw_release = False
 for name, job in jobs.items():
     steps = job.get("steps") or []
     test_positions = [i for i, s in enumerate(steps) if runs_tests(s)]
+    release_positions = [i for i, s in enumerate(steps) if creates_release(s)]
     tag_positions = [i for i, s in enumerate(steps) if moves_v1_tag(s)]
+    if release_positions:
+        saw_release = True
+        assert test_positions, (
+            f"job {name!r} creates a GitHub Release but never runs cargo test"
+        )
+        assert min(test_positions) < min(release_positions), (
+            f"job {name!r} must run cargo test before creating a GitHub Release"
+        )
+        for i in release_positions:
+            assert releases_pushed_tag(steps[i]), (
+                f"job {name!r} release step must target the pushed tag"
+                " ($GITHUB_REF_NAME / github.ref_name), not a hardcoded tag"
+            )
     if not tag_positions:
         continue
     saw_tag_move = True
@@ -59,11 +88,15 @@ for name, job in jobs.items():
     )
 
 assert saw_tag_move, "no job moves the v1 major tag"
-print("release.yml: v* tag trigger; cargo test before tag move; v1 tag move is final")
+assert saw_release, "no job creates a GitHub Release for the pushed v* tag"
+print(
+    "release.yml: v* tag trigger; cargo test before release and tag move;"
+    " GitHub Release for the pushed tag; v1 tag move is final"
+)
 "#;
 
 #[test]
-fn release_workflow_moves_v1_tag_only_after_tests_pass() {
+fn release_workflow_creates_release_and_moves_v1_tag_only_after_tests_pass() {
     let workflow = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml");
     assert!(
         workflow.is_file(),

@@ -29,6 +29,11 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+
       - name: Move v1 major tag
         run: |
           git config user.name "github-actions[bot]"
