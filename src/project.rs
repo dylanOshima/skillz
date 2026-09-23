@@ -82,13 +82,94 @@ impl Default for Policy {
     }
 }
 
+/// One entry of the report v2 `per_target` array (spec §4): the compatibility
+/// verdict for a single target, the features omitted from that target when
+/// degraded, and the diagnostics explaining them.
+#[derive(Serialize)]
+struct TargetReport {
+    harness: &'static str,
+    compatibility: &'static str,
+    degraded_features: Vec<&'static str>,
+    diagnostics: Vec<String>,
+}
+
+fn portable_target(harness: Harness) -> TargetReport {
+    TargetReport {
+        harness: harness.as_str(),
+        compatibility: "portable",
+        degraded_features: Vec::new(),
+        diagnostics: Vec::new(),
+    }
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     version: u32,
     source: &'a str,
     targets: Vec<&'a str>,
-    compatibility: &'a str,
-    diagnostics: Vec<String>,
+    source_commit: String,
+    action_ref: String,
+    per_target: Vec<TargetReport>,
+    checksums: &'static str,
+}
+
+/// Ambient CI context a build reads: the ref type for the release-tag guard
+/// and the provenance sources recorded in the report. Split out so tests can
+/// drive builds hermetically, without a live GitHub Actions environment.
+struct BuildEnv {
+    ref_type: Option<String>,
+    github_sha: Option<String>,
+    action_ref: Option<String>,
+}
+
+impl BuildEnv {
+    fn from_env() -> Self {
+        Self {
+            ref_type: env::var("GITHUB_REF_TYPE").ok(),
+            github_sha: env::var("GITHUB_SHA").ok(),
+            action_ref: env::var("GITHUB_ACTION_REF").ok(),
+        }
+    }
+
+    /// No CI context: local-build semantics (spec §3 fallbacks).
+    #[cfg(test)]
+    fn local() -> Self {
+        Self {
+            ref_type: None,
+            github_sha: None,
+            action_ref: None,
+        }
+    }
+}
+
+/// Report provenance (spec §3): the commit that produced the build is
+/// `GITHUB_SHA` when Actions provides it, else `git rev-parse HEAD` in the
+/// project directory, else `"unknown"`.
+fn resolve_source_commit(github_sha: Option<&str>, cwd: &Path) -> String {
+    if let Some(sha) = github_sha {
+        return sha.to_string();
+    }
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(cwd)
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            if let Ok(stdout) = String::from_utf8(out.stdout) {
+                let sha = stdout.trim();
+                if !sha.is_empty() {
+                    return sha.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Report provenance (spec §3): the skillz action ref that built the tree is
+/// `GITHUB_ACTION_REF` in action context, else `"local"`.
+fn resolve_action_ref(github_action_ref: Option<&str>) -> String {
+    github_action_ref.unwrap_or("local").to_string()
 }
 
 pub fn init(args: &InitArgs) -> Result<()> {
@@ -155,15 +236,18 @@ pub fn init(args: &InitArgs) -> Result<()> {
 
 pub fn build(args: &BuildArgs) -> Result<()> {
     let cwd = env::current_dir().context("failed to determine project directory")?;
+    build_in(&cwd, args, &BuildEnv::from_env())
+}
+
+fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
     let config_path = cwd.join(&args.config);
     let config: Config = serde_yaml::from_str(
         &fs::read_to_string(&config_path)
             .with_context(|| format!("read {}", config_path.display()))?,
     )
     .with_context(|| format!("parse {}", config_path.display()))?;
-    validate_config(&config, &cwd)?;
-    let ref_type = env::var("GITHUB_REF_TYPE").ok();
-    enforce_release_tag_policy(&config.policy.unsupported, ref_type.as_deref())?;
+    validate_config(&config, cwd)?;
+    enforce_release_tag_policy(&config.policy.unsupported, env.ref_type.as_deref())?;
     let output = absolute(&cwd, &args.output);
     if output == cwd || output == cwd.join(&config.paths.source) {
         bail!("output directory must not overlap the project or source directory")
@@ -174,7 +258,7 @@ pub fn build(args: &BuildArgs) -> Result<()> {
     fs::create_dir_all(&output)?;
     let source = cwd.join(&config.paths.source);
     let skills = config.paths.skills.as_ref().map(|p| cwd.join(p));
-    let mut diagnostics = Vec::new();
+    let mut per_target = Vec::new();
     for target in &config.targets {
         // OpenCode V1 installs Git packages from the repository root. Keeping the
         // package there also lets Claude/Codex marketplace catalogs reference
@@ -184,44 +268,40 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         } else {
             output.join(target.as_str())
         };
-        match target {
+        let record = match target {
             Harness::Opencode if config.source == Harness::Opencode => {
-                copy_opencode(&source, &target_dir)?
+                copy_opencode(&source, &target_dir)?;
+                portable_target(Harness::Opencode)
             }
-            Harness::Claude => render_skill_plugin(
-                &config,
-                skills.as_deref(),
-                &target_dir,
-                Harness::Claude,
-                &mut diagnostics,
-            )?,
-            Harness::Codex => render_skill_plugin(
-                &config,
-                skills.as_deref(),
-                &target_dir,
-                Harness::Codex,
-                &mut diagnostics,
-            )?,
-            Harness::Opencode => {
-                render_opencode_shell(&config, skills.as_deref(), &target_dir, &mut diagnostics)?
+            Harness::Claude => {
+                render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Claude)?
             }
-        }
+            Harness::Codex => {
+                render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Codex)?
+            }
+            Harness::Opencode => render_opencode_shell(&config, skills.as_deref(), &target_dir)?,
+        };
+        per_target.push(record);
     }
     write_marketplaces(&config, &output)?;
-    let compatibility = if diagnostics.is_empty() {
-        "portable"
-    } else {
-        "adapter-required"
-    };
-    if config.policy.unsupported == "error" && !diagnostics.is_empty() {
-        bail!("target overrides are required: {}", diagnostics.join("; "))
+    let degraded = per_target.iter().any(|t| t.compatibility == "degraded");
+    if config.policy.unsupported == "error" && degraded {
+        let detail = per_target
+            .iter()
+            .filter(|t| t.compatibility == "degraded")
+            .map(|t| format!("{}: {}", t.harness, t.diagnostics.join("; ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!("target overrides are required: {detail}");
     }
     let report = Report {
-        version: 1,
+        version: 2,
         source: config.source.as_str(),
         targets: config.targets.iter().map(|x| x.as_str()).collect(),
-        compatibility,
-        diagnostics,
+        source_commit: resolve_source_commit(env.github_sha.as_deref(), cwd),
+        action_ref: resolve_action_ref(env.action_ref.as_deref()),
+        per_target,
+        checksums: "SHA256SUMS",
     };
     fs::write(
         output.join("skillz-report.json"),
@@ -231,7 +311,7 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         "Built {} targets in {} ({})",
         config.targets.len(),
         output.display(),
-        compatibility
+        if degraded { "degraded" } else { "portable" }
     );
     Ok(())
 }
@@ -241,8 +321,7 @@ fn render_skill_plugin(
     skills: Option<&Path>,
     target: &Path,
     harness: Harness,
-    diagnostics: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<TargetReport> {
     let skills = skills.context("paths.skills is required to build Claude or Codex outputs")?;
     copy_dir(skills, &target.join("skills"), &BTreeSet::new())?;
     let manifest_dir = match harness {
@@ -257,21 +336,26 @@ fn render_skill_plugin(
         serde_json::to_string_pretty(&manifest)?,
     )?;
     if config.source == Harness::Opencode {
-        diagnostics.push(format!(
-            "{} runtime, agents and commands require a {} override",
-            config.source.as_str(),
-            harness.as_str()
-        ));
+        Ok(TargetReport {
+            harness: harness.as_str(),
+            compatibility: "degraded",
+            degraded_features: vec!["runtime", "agents", "commands"],
+            diagnostics: vec![format!(
+                "{} runtime, agents and commands require a {} override",
+                config.source.as_str(),
+                harness.as_str()
+            )],
+        })
+    } else {
+        Ok(portable_target(harness))
     }
-    Ok(())
 }
 
 fn render_opencode_shell(
     config: &Config,
     skills: Option<&Path>,
     target: &Path,
-    diagnostics: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<TargetReport> {
     let skills = skills.context("paths.skills is required to build an OpenCode output")?;
     copy_dir(skills, &target.join("skills"), &BTreeSet::new())?;
     let package = serde_json::json!({ "name": format!("opencode-{}", config.plugin.name), "version": "0.0.0-skillz", "type": "module", "files": ["skills"], "skillz": { "generated": true } });
@@ -279,11 +363,15 @@ fn render_opencode_shell(
         target.join("package.json"),
         serde_json::to_string_pretty(&package)?,
     )?;
-    diagnostics.push(format!(
-        "{} source needs an OpenCode runtime override",
-        config.source.as_str()
-    ));
-    Ok(())
+    Ok(TargetReport {
+        harness: Harness::Opencode.as_str(),
+        compatibility: "degraded",
+        degraded_features: vec!["runtime"],
+        diagnostics: vec![format!(
+            "{} source needs an OpenCode runtime override",
+            config.source.as_str()
+        )],
+    })
 }
 
 fn copy_opencode(source: &Path, target: &Path) -> Result<()> {
@@ -394,9 +482,7 @@ fn validate_config(config: &Config, cwd: &Path) -> Result<()> {
 /// ("branch" or "tag" in Actions), or `None` for local builds.
 fn enforce_release_tag_policy(policy: &str, ref_type: Option<&str>) -> Result<()> {
     if policy == "warn" && ref_type == Some("tag") {
-        bail!(
-            "release-tag builds are error-only; fix the diagnostics or provide overrides"
-        );
+        bail!("release-tag builds are error-only; fix the diagnostics or provide overrides");
     }
     Ok(())
 }
@@ -528,28 +614,80 @@ jobs:
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    #[test]
-    fn opencode_build_produces_three_install_roots() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
+
+    const OPENCODE_WARN_CONFIG: &str = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n";
+    const OPENCODE_DEFAULT_POLICY_CONFIG: &str = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n";
+    const CLAUDE_WARN_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: skills\npolicy:\n  unsupported: warn\n";
+
+    fn scaffold_opencode_source(root: &Path) {
         fs::create_dir_all(root.join("dist/skills/example")).unwrap();
         fs::write(
             root.join("dist/skills/example/SKILL.md"),
             "---\nname: example\ndescription: test\n---\n",
         )
         .unwrap();
-        fs::create_dir_all(root.join("dist")).unwrap();
         fs::write(root.join("dist/index.js"), "export {};\n").unwrap();
         fs::write(root.join("package.json"), "{\"name\":\"example\"}").unwrap();
-        fs::write(root.join("skillz.yaml"), "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n").unwrap();
-        let old = env::current_dir().unwrap();
-        env::set_current_dir(root).unwrap();
-        build(&BuildArgs {
-            config: "skillz.yaml".into(),
-            output: "out".into(),
-        })
-        .unwrap();
-        env::set_current_dir(old).unwrap();
+    }
+
+    fn write_config(root: &Path, yaml: &str) {
+        fs::write(root.join("skillz.yaml"), yaml).unwrap();
+    }
+
+    fn build_local(root: &Path) -> Result<()> {
+        build_in(
+            root,
+            &BuildArgs {
+                config: "skillz.yaml".into(),
+                output: "out".into(),
+            },
+            &BuildEnv::local(),
+        )
+    }
+
+    fn read_report(root: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(root.join("out/skillz-report.json")).unwrap())
+            .unwrap()
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn commit_all(root: &Path) {
+        git(root, &["add", "-A"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=skillz@example.com",
+                "-c",
+                "user.name=skillz",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+    }
+
+    #[test]
+    fn opencode_build_produces_three_install_roots() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
         assert!(root.join("out/claude/.claude-plugin/plugin.json").exists());
         assert!(root.join("out/codex/.codex-plugin/plugin.json").exists());
         assert!(root.join("out/package.json").exists());
@@ -557,6 +695,187 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(root.join("out/package.json")).unwrap())
                 .unwrap();
         assert!(package.get("devDependencies").is_none());
+    }
+
+    #[test]
+    fn report_v2_matches_spec_schema() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let report = read_report(root);
+        let keys: BTreeSet<&str> = report
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "version",
+                "source",
+                "targets",
+                "source_commit",
+                "action_ref",
+                "per_target",
+                "checksums",
+            ])
+        );
+        assert_eq!(report["version"], 2);
+        assert_eq!(report["source"], "opencode");
+        assert_eq!(
+            report["targets"],
+            serde_json::json!(["claude", "codex", "opencode"])
+        );
+        assert_eq!(report["source_commit"], "unknown");
+        assert_eq!(report["action_ref"], "local");
+        assert_eq!(report["checksums"], "SHA256SUMS");
+        let per_target = report["per_target"].as_array().unwrap();
+        assert_eq!(per_target.len(), 3);
+        let claude = &per_target[0];
+        let record_keys: BTreeSet<&str> = claude
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            record_keys,
+            BTreeSet::from([
+                "harness",
+                "compatibility",
+                "degraded_features",
+                "diagnostics"
+            ])
+        );
+        assert_eq!(claude["harness"], "claude");
+        assert_eq!(claude["compatibility"], "degraded");
+        assert_eq!(
+            claude["degraded_features"],
+            serde_json::json!(["runtime", "agents", "commands"])
+        );
+        assert_eq!(
+            claude["diagnostics"],
+            serde_json::json!(["opencode runtime, agents and commands require a claude override"])
+        );
+        let codex = &per_target[1];
+        assert_eq!(codex["harness"], "codex");
+        assert_eq!(codex["compatibility"], "degraded");
+        assert_eq!(
+            codex["degraded_features"],
+            serde_json::json!(["runtime", "agents", "commands"])
+        );
+        assert_eq!(
+            codex["diagnostics"],
+            serde_json::json!(["opencode runtime, agents and commands require a codex override"])
+        );
+        let opencode = &per_target[2];
+        assert_eq!(opencode["harness"], "opencode");
+        assert_eq!(opencode["compatibility"], "portable");
+        assert_eq!(opencode["degraded_features"], serde_json::json!([]));
+        assert_eq!(opencode["diagnostics"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn per_target_compatibility_reflects_each_target_pairing() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("skills/example")).unwrap();
+        fs::write(
+            root.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: test\n---\n",
+        )
+        .unwrap();
+        write_config(root, CLAUDE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let per_target = read_report(root)["per_target"].as_array().unwrap().clone();
+        assert_eq!(per_target[0]["harness"], "claude");
+        assert_eq!(per_target[0]["compatibility"], "portable");
+        assert_eq!(per_target[0]["degraded_features"], serde_json::json!([]));
+        assert_eq!(per_target[1]["harness"], "codex");
+        assert_eq!(per_target[1]["compatibility"], "portable");
+        assert_eq!(per_target[1]["degraded_features"], serde_json::json!([]));
+        assert_eq!(per_target[2]["harness"], "opencode");
+        assert_eq!(per_target[2]["compatibility"], "degraded");
+        assert_eq!(
+            per_target[2]["degraded_features"],
+            serde_json::json!(["runtime"])
+        );
+        assert_eq!(
+            per_target[2]["diagnostics"],
+            serde_json::json!(["claude source needs an OpenCode runtime override"])
+        );
+    }
+
+    #[test]
+    fn report_records_resolved_provenance() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        let sha = "a".repeat(40);
+        let action_ref = "b".repeat(40);
+        build_in(
+            root,
+            &BuildArgs {
+                config: "skillz.yaml".into(),
+                output: "out".into(),
+            },
+            &BuildEnv {
+                ref_type: None,
+                github_sha: Some(sha.clone()),
+                action_ref: Some(action_ref.clone()),
+            },
+        )
+        .unwrap();
+        let report = read_report(root);
+        assert_eq!(report["source_commit"].as_str().unwrap(), sha);
+        assert_eq!(report["action_ref"].as_str().unwrap(), action_ref);
+    }
+
+    #[test]
+    fn report_source_commit_falls_back_to_git_head() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        git(root, &["init"]);
+        commit_all(root);
+        build_local(root).unwrap();
+        let report = read_report(root);
+        let head = git(root, &["rev-parse", "HEAD"]).trim().to_string();
+        assert!(!head.is_empty());
+        assert_eq!(report["source_commit"].as_str().unwrap(), head);
+    }
+
+    #[test]
+    fn resolve_source_commit_prefers_github_sha_over_repo_head() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("file.txt"), "x").unwrap();
+        git(root, &["init"]);
+        commit_all(root);
+        let sha = "c".repeat(40);
+        assert_eq!(resolve_source_commit(Some(&sha), root), sha);
+    }
+
+    #[test]
+    fn error_policy_build_fails_naming_each_degraded_target() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_DEFAULT_POLICY_CONFIG);
+        let err = build_local(root).unwrap_err().to_string();
+        assert!(err.contains("target overrides are required"), "{err}");
+        assert!(err.contains("claude:"), "{err}");
+        assert!(err.contains("codex:"), "{err}");
+        assert!(
+            err.contains("opencode runtime, agents and commands require a claude override"),
+            "{err}"
+        );
+        assert!(!root.join("out/skillz-report.json").exists());
     }
 
     #[test]
@@ -569,7 +888,9 @@ mod tests {
     #[test]
     fn unknown_config_key_fails_naming_the_key() {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\nbogus_config: nope\n";
-        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        let err = serde_yaml::from_str::<Config>(yaml)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown field"), "{err}");
         assert!(err.contains("bogus_config"), "{err}");
     }
@@ -577,7 +898,9 @@ mod tests {
     #[test]
     fn unknown_plugin_key_fails_naming_the_key() {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\n  bogus_plugin: nope\npaths:\n  source: .\n  skills: dist/skills\n";
-        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        let err = serde_yaml::from_str::<Config>(yaml)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown field"), "{err}");
         assert!(err.contains("bogus_plugin"), "{err}");
     }
@@ -585,7 +908,9 @@ mod tests {
     #[test]
     fn unknown_paths_key_fails_naming_the_key() {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n  bogus_paths: nope\n";
-        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        let err = serde_yaml::from_str::<Config>(yaml)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown field"), "{err}");
         assert!(err.contains("bogus_paths"), "{err}");
     }
@@ -593,7 +918,9 @@ mod tests {
     #[test]
     fn unknown_publish_key_fails_naming_the_key() {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npublish:\n  branch: skillz-build\n  bogus_publish: nope\n";
-        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        let err = serde_yaml::from_str::<Config>(yaml)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown field"), "{err}");
         assert!(err.contains("bogus_publish"), "{err}");
     }
@@ -601,7 +928,9 @@ mod tests {
     #[test]
     fn unknown_policy_key_fails_naming_the_key() {
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n  bogus_policy: nope\n";
-        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        let err = serde_yaml::from_str::<Config>(yaml)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown field"), "{err}");
         assert!(err.contains("bogus_policy"), "{err}");
     }
