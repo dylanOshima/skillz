@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -172,6 +172,112 @@ fn resolve_action_ref(github_action_ref: Option<&str>) -> String {
     github_action_ref.unwrap_or("local").to_string()
 }
 
+/// Name of the generated checksum manifest (spec §3): `skillz build` writes
+/// it at the output root covering every generated file except itself, and
+/// report v2's `checksums` field points at it.
+const SHA256SUMS_FILE: &str = "SHA256SUMS";
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Walk the generated tree and hash every file except a root-level
+/// SHA256SUMS manifest, keyed by slash-separated relative path (spec §3).
+fn checksum_tree(tree: &Path) -> Result<BTreeMap<String, String>> {
+    let mut entries = BTreeMap::new();
+    walk_checksums(tree, "", &mut entries)?;
+    Ok(entries)
+}
+
+fn walk_checksums(dir: &Path, rel: &str, entries: &mut BTreeMap<String, String>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if rel.is_empty() && name == SHA256SUMS_FILE {
+            continue;
+        }
+        let rel_path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            walk_checksums(&path, &rel_path, entries)?;
+        } else if ty.is_file() {
+            let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let digest = hex_sha256(&bytes);
+            entries.insert(rel_path, digest);
+        }
+    }
+    Ok(())
+}
+
+/// Write `SHA256SUMS` at the output root covering every other generated
+/// file (spec §3), in `sha256sum -c` compatible `<digest>  <path>` form,
+/// path-sorted for deterministic output.
+fn write_sha256sums(output: &Path) -> Result<()> {
+    let entries = checksum_tree(output)?;
+    let mut manifest = String::new();
+    for (path, digest) in &entries {
+        manifest.push_str(&format!("{digest}  {path}\n"));
+    }
+    let manifest_path = output.join(SHA256SUMS_FILE);
+    fs::write(&manifest_path, manifest).with_context(|| format!("write {}", manifest_path.display()))
+}
+
+/// Verify a distribution tree against its `SHA256SUMS` manifest (spec §5
+/// step 5): re-hash every file the manifest lists and fail closed, naming
+/// the offending path, on a tampered or missing file. Returns `Ok(())`
+/// only when every entry matches the tree. `skillz publish` runs this
+/// against the committed tree before pushing.
+// No non-test caller yet: the publish subcommand (spec §5, task T005) wires
+// this in; tests exercise it today. Remove the allow when that lands.
+#[allow(dead_code)]
+pub fn verify_sha256sums(tree: &Path) -> Result<()> {
+    let manifest_path = tree.join(SHA256SUMS_FILE);
+    let manifest = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("read {}", manifest_path.display()))?;
+    let mut expected: BTreeMap<String, String> = BTreeMap::new();
+    for (index, line) in manifest.lines().enumerate() {
+        let (digest, path) = line
+            .split_once("  ")
+            .with_context(|| format!("malformed {} line {}", SHA256SUMS_FILE, index + 1))?;
+        if digest.is_empty() || path.is_empty() {
+            bail!(
+                "malformed {} line {}: {}",
+                SHA256SUMS_FILE,
+                index + 1,
+                line
+            );
+        }
+        if expected.insert(path.to_string(), digest.to_string()).is_some() {
+            bail!("duplicate {} entry: {}", SHA256SUMS_FILE, path);
+        }
+    }
+    let actual = checksum_tree(tree)?;
+    for (path, digest) in &expected {
+        match actual.get(path) {
+            None => bail!("missing from tree: {}", path),
+            Some(found) if found != digest => {
+                bail!(
+                    "checksum mismatch: {}: expected {}, found {}",
+                    path,
+                    digest,
+                    found
+                )
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn init(args: &InitArgs) -> Result<()> {
     let cwd = env::current_dir().context("failed to determine project directory")?;
     let name = args.name.clone().unwrap_or_else(|| {
@@ -307,6 +413,7 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
         output.join("skillz-report.json"),
         serde_json::to_string_pretty(&report)?,
     )?;
+    write_sha256sums(&output)?;
     println!(
         "Built {} targets in {} ({})",
         config.targets.len(),
@@ -986,5 +1093,143 @@ mod tests {
     #[test]
     fn release_tag_guard_allows_warn_when_ref_type_unset() {
         enforce_release_tag_policy("warn", None).unwrap();
+    }
+
+    /// Independent tree walk for the SHA256SUMS coverage test: every file
+    /// under `dir` except a root-level SHA256SUMS, as slash-separated
+    /// relative paths.
+    fn collect_tree_files(dir: &Path, rel: &str, files: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if rel.is_empty() && name == "SHA256SUMS" {
+                continue;
+            }
+            let rel_path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type().unwrap().is_dir() {
+                collect_tree_files(&entry.path(), &rel_path, files);
+            } else {
+                files.push(rel_path);
+            }
+        }
+    }
+
+    fn read_manifest(root: &Path) -> Vec<(String, String)> {
+        let manifest_path = root.join("out/SHA256SUMS");
+        let manifest = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|_| panic!("SHA256SUMS must exist at {}", manifest_path.display()));
+        assert!(manifest.ends_with('\n'), "manifest must end with a newline");
+        manifest
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let (digest, path) = line.split_once("  ").unwrap_or_else(|| {
+                    panic!("malformed SHA256SUMS line {}: {line}", i + 1)
+                });
+                (digest.to_string(), path.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sha256sums_lists_every_generated_file_except_itself() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let entries = read_manifest(root);
+        assert!(!entries.is_empty(), "manifest must not be empty");
+        let mut manifest_paths = Vec::new();
+        for (digest, path) in &entries {
+            assert_eq!(digest.len(), 64, "digest for {path} must be sha256 hex");
+            assert!(
+                digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "digest for {path} must be lowercase hex: {digest}"
+            );
+            assert_ne!(path, "SHA256SUMS", "manifest must not list itself");
+            manifest_paths.push(path.clone());
+        }
+        let mut sorted = manifest_paths.clone();
+        sorted.sort();
+        assert_eq!(manifest_paths, sorted, "manifest entries must be path-sorted");
+        let mut tree_files = Vec::new();
+        collect_tree_files(&root.join("out"), "", &mut tree_files);
+        tree_files.sort();
+        assert_eq!(
+            manifest_paths, tree_files,
+            "SHA256SUMS must cover exactly the generated tree"
+        );
+        for spot_check in ["skillz-report.json", "claude/skills/example/SKILL.md"] {
+            let digest = entries
+                .iter()
+                .find(|(_, path)| path == spot_check)
+                .map(|(digest, _)| digest.clone())
+                .unwrap_or_else(|| panic!("manifest must list {spot_check}"));
+            let bytes = fs::read(root.join("out").join(spot_check)).unwrap();
+            assert_eq!(digest, hex_sha256(&bytes), "digest mismatch for {spot_check}");
+        }
+    }
+
+    #[test]
+    fn verify_sha256sums_passes_on_an_untouched_build() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        verify_sha256sums(&root.join("out")).unwrap();
+    }
+
+    #[test]
+    fn verify_sha256sums_detects_a_tampered_file() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        fs::write(
+            root.join("out/claude/skills/example/SKILL.md"),
+            "---\nname: example\ndescription: tampered\n---\n",
+        )
+        .unwrap();
+        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        assert!(
+            err.contains("claude/skills/example/SKILL.md"),
+            "error must name the tampered file: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_sha256sums_detects_a_missing_file() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        fs::remove_file(root.join("out/package.json")).unwrap();
+        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        assert!(err.contains("missing"), "{err}");
+        assert!(
+            err.contains("package.json"),
+            "error must name the missing file: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_sha256sums_fails_when_the_manifest_is_absent() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        fs::remove_file(root.join("out/SHA256SUMS")).unwrap();
+        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        assert!(err.contains("SHA256SUMS"), "{err}");
     }
 }
