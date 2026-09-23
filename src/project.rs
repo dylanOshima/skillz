@@ -28,6 +28,7 @@ impl Harness {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     version: u32,
     source: Harness,
@@ -41,6 +42,7 @@ struct Config {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Plugin {
     name: String,
     description: String,
@@ -48,16 +50,19 @@ struct Plugin {
     marketplace: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Paths {
     source: PathBuf,
     skills: Option<PathBuf>,
 }
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Publish {
     #[serde(default = "default_branch")]
     branch: String,
 }
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Policy {
     #[serde(default = "default_unsupported")]
     unsupported: String,
@@ -67,7 +72,7 @@ fn default_branch() -> String {
     "skillz-build".into()
 }
 fn default_unsupported() -> String {
-    "warn".into()
+    "error".into()
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -157,6 +162,8 @@ pub fn build(args: &BuildArgs) -> Result<()> {
     )
     .with_context(|| format!("parse {}", config_path.display()))?;
     validate_config(&config, &cwd)?;
+    let ref_type = env::var("GITHUB_REF_TYPE").ok();
+    enforce_release_tag_policy(&config.policy.unsupported, ref_type.as_deref())?;
     let output = absolute(&cwd, &args.output);
     if output == cwd || output == cwd.join(&config.paths.source) {
         bail!("output directory must not overlap the project or source directory")
@@ -381,6 +388,19 @@ fn validate_config(config: &Config, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Release-tag builds are error-only (spec §1): an explicit `warn` policy
+/// must refuse to build when GitHub reports a tag ref, so degradation can
+/// never ride a release silently. `ref_type` is `GITHUB_REF_TYPE`
+/// ("branch" or "tag" in Actions), or `None` for local builds.
+fn enforce_release_tag_policy(policy: &str, ref_type: Option<&str>) -> Result<()> {
+    if policy == "warn" && ref_type == Some("tag") {
+        bail!(
+            "release-tag builds are error-only; fix the diagnostics or provide overrides"
+        );
+    }
+    Ok(())
+}
+
 fn validate_name(value: &str) -> Result<()> {
     if value.is_empty()
         || !value
@@ -537,5 +557,76 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(root.join("out/package.json")).unwrap())
                 .unwrap();
         assert!(package.get("devDependencies").is_none());
+    }
+
+    #[test]
+    fn omitted_policy_defaults_to_error() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n";
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.policy.unsupported, "error");
+    }
+
+    #[test]
+    fn unknown_config_key_fails_naming_the_key() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\nbogus_config: nope\n";
+        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_config"), "{err}");
+    }
+
+    #[test]
+    fn unknown_plugin_key_fails_naming_the_key() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\n  bogus_plugin: nope\npaths:\n  source: .\n  skills: dist/skills\n";
+        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_plugin"), "{err}");
+    }
+
+    #[test]
+    fn unknown_paths_key_fails_naming_the_key() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n  bogus_paths: nope\n";
+        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_paths"), "{err}");
+    }
+
+    #[test]
+    fn unknown_publish_key_fails_naming_the_key() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npublish:\n  branch: skillz-build\n  bogus_publish: nope\n";
+        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_publish"), "{err}");
+    }
+
+    #[test]
+    fn unknown_policy_key_fails_naming_the_key() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n  bogus_policy: nope\n";
+        let err = serde_yaml::from_str::<Config>(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_policy"), "{err}");
+    }
+
+    #[test]
+    fn release_tag_guard_rejects_warn_on_tag() {
+        let err = enforce_release_tag_policy("warn", Some("tag"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release-tag builds are error-only"), "{err}");
+        assert!(err.contains("provide overrides"), "{err}");
+    }
+
+    #[test]
+    fn release_tag_guard_allows_warn_on_branch() {
+        enforce_release_tag_policy("warn", Some("branch")).unwrap();
+    }
+
+    #[test]
+    fn release_tag_guard_allows_error_on_tag() {
+        enforce_release_tag_policy("error", Some("tag")).unwrap();
+    }
+
+    #[test]
+    fn release_tag_guard_allows_warn_when_ref_type_unset() {
+        enforce_release_tag_policy("warn", None).unwrap();
     }
 }
