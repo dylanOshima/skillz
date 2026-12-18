@@ -3,6 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::project::{self, Harness};
+use crate::publish;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,6 +22,17 @@ pub enum Commands {
     Init(InitArgs),
     /// Render all enabled harness packages from the configured source tree.
     Build(BuildArgs),
+    /// Build, then commit the generated tree to the distribution branch and push.
+    Publish(PublishArgs),
+    /// Re-pin the workflow to the latest skillz release commit and regenerate INSTALL.md.
+    Refresh(RefreshArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RefreshArgs {
+    /// Full 40-character commit SHA to pin, skipping the GitHub API lookup.
+    #[arg(long)]
+    pub action_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -54,9 +66,20 @@ pub struct BuildArgs {
     pub output: PathBuf,
 }
 
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    #[arg(long, default_value = "skillz.yaml")]
+    pub config: PathBuf,
+    /// Git remote that receives the distribution branch.
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+}
+
 pub fn run() -> Result<()> {
     match Cli::parse().command {
         Commands::Init(args) => project::init(&args),
         Commands::Build(args) => project::build(&args),
+        Commands::Publish(args) => publish::publish(&args),
+        Commands::Refresh(args) => project::refresh(&args),
     }
 }

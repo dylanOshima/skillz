@@ -1,5 +1,6 @@
 mod cli;
 mod project;
+mod publish;
 
 fn main() {
     if let Err(err) = cli::run() {

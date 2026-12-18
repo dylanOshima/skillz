@@ -1,77 +1,99 @@
 # Command Reference
 
-## Global options
+`skillz` is an onboarding and build tool for plugin repositories. It has four
+commands: `init`, `build`, `publish` and `refresh`. The earlier
+create/update/delete/list skill-authoring commands no longer exist.
 
-- `--root <path>`: override the skill root directory for this run.
-- `--agent codex|claude`: choose agent for create/update.
-- `--yes`: skip confirmations where supported.
+## `skillz init`
 
-## `skillz create`
-
-Create a new skill from an interactive deep-dive session.
-
-Examples:
+Add Skillz configuration and a GitHub workflow to the current plugin repository.
 
 ```bash
-cargo run -- create
-cargo run -- create --name api-checker --intent "Validate OpenAPI contracts" --agent codex
-cargo run -- create --name pr-writer --install both --alias pr-helper
+skillz init --source opencode --skills-path dist/skills
 ```
 
-Behavior summary:
+Flags:
 
-1. Collect name + intent.
-2. Run interactive agent session.
-3. Read generated brief JSON.
-4. Generate canonical `SKILL.md` and optional resources.
-5. Ask install target and alias.
+- `--source <claude|codex|opencode>` (required): the native harness that owns the source files.
+- `--name <name>`: plugin name. Defaults to the current directory name.
+- `--description <text>`: description used in generated manifests.
+- `--source-path <path>`: native source root relative to the project. Default `.`.
+- `--skills-path <path>`: portable skills directory relative to the project.
+- `--force`: overwrite an existing `skillz.yaml` or workflow.
 
-## `skillz update`
+Writes `skillz.yaml`, `.github/workflows/skillz.yml`, `INSTALL.md` and
+`.gitignore` entries. The generated config targets all three harnesses with
+`publish.branch: skillz-build` and `policy.unsupported: error`. The workflow is
+pinned to the floating `v1` tag; run `skillz refresh` to pin a commit SHA.
 
-Update an existing canonical skill.
+### `skillz.yaml` schema
 
-Examples:
+Unknown keys are rejected at parse time, naming the offending key.
+
+```yaml
+version: 1
+source: opencode              # claude | codex | opencode
+targets: [claude, codex, opencode]
+plugin:
+  name: my-plugin
+  description: Short description
+  marketplace: my-plugin-skillz   # optional
+paths:
+  source: .
+  skills: dist/skills             # optional
+publish:
+  branch: skillz-build            # default
+policy:
+  unsupported: error              # error (default) | warn
+```
+
+## `skillz build`
+
+Render all enabled harness packages from the configured source tree.
 
 ```bash
-cargo run -- update
-cargo run -- update --name api-checker --request "Add rollback section" --agent claude
+skillz build --config skillz.yaml --output .skillz/build
 ```
 
-Behavior summary:
+- `--config <path>`: config file. Default `skillz.yaml`.
+- `--output <dir>`: generated output directory. Default `.skillz/build`.
 
-1. Select skill.
-2. Capture update request.
-3. Run interactive session inside the skill folder.
-4. Validate source.
-5. Re-render and re-sync existing aliases.
+Writes the target trees, `skillz-report.json` (report v2: per-target
+`compatibility`, `degraded_features`, `diagnostics`, plus `source_commit` and
+`action_ref`) and `SHA256SUMS` covering every other generated file. With
+`policy.unsupported: error`, unsupported features fail the build. Under
+`warn`, degraded targets get a description suffix and a `## Compatibility`
+section in the generated OpenCode README. When `GITHUB_REF_TYPE` is `tag`,
+`warn` is refused: release-tag builds are error-only.
 
-## `skillz delete`
+## `skillz publish`
 
-Delete a skill from source and aliases.
-
-Examples:
+Build, then commit the generated tree to the distribution branch and push.
 
 ```bash
-cargo run -- delete
-cargo run -- delete --name api-checker --yes
+skillz publish --config skillz.yaml --remote origin
 ```
 
-## `skillz list`
+- `--config <path>`: config file. Default `skillz.yaml`.
+- `--remote <name>`: Git remote receiving the branch. Default `origin`.
 
-List canonical skills and installation paths.
+Builds into a temporary directory, stages the tree in an isolated worktree,
+checks it against `SHA256SUMS`, commits `build(skillz): <source_commit>` and
+pushes. A non-fast-forward rejection is re-applied onto the new tip, up to 3
+attempts; it never force-pushes.
 
-Examples:
+## `skillz refresh`
+
+Re-pin the workflow to a skillz release commit and regenerate `INSTALL.md`.
+`skillz.yaml` is not modified.
 
 ```bash
-cargo run -- list
-cargo run -- --root /tmp/my-llm-root list
+skillz refresh
+skillz refresh --action-ref 0123456789abcdef0123456789abcdef01234567
 ```
 
-## Case-insensitive aliases
+- `--action-ref <sha>`: full 40-character commit SHA to pin, skipping the GitHub API lookup. Anything else is rejected.
 
-All command names also work as title-case aliases:
-
-- `Create`
-- `Update`
-- `Delete`
-- `List`
+Without the flag, refresh resolves the latest release commit from the GitHub
+API, then falls back to `GITHUB_ACTION_REF` (also required to be a full
+40-character SHA). If neither yields a SHA it fails with manual instructions.

@@ -16,51 +16,27 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      with:
+        toolchain: stable
     - name: Build generated plugin packages
+      if: inputs.mode != 'publish'
       shell: bash
       env:
         SKILLZ_CONFIG: ${{ inputs.config }}
         SKILLZ_OUTPUT: ${{ inputs.output }}
-        SKILLZ_MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
-        if [ "$SKILLZ_MODE" = "publish" ]; then
-          BUILD_OUTPUT="$RUNNER_TEMP/skillz-build"
-        else
-          BUILD_OUTPUT="$GITHUB_WORKSPACE/$SKILLZ_OUTPUT"
-        fi
-        cargo run --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" -- build --config "$SKILLZ_CONFIG" --output "$BUILD_OUTPUT"
-        echo "SKILLZ_BUILD_OUTPUT=$BUILD_OUTPUT" >> "$GITHUB_ENV"
+        cargo run --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" -- build --config "$SKILLZ_CONFIG" --output "$GITHUB_WORKSPACE/$SKILLZ_OUTPUT"
     - name: Publish generated distribution branch
       if: inputs.mode == 'publish'
       shell: bash
       env:
         SKILLZ_CONFIG: ${{ inputs.config }}
-        SKILLZ_OUTPUT: ${{ inputs.output }}
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
-        BRANCH="$(sed -n '/^publish:/,/^[^ ]/ s/^  branch:[[:space:]]*//p' "$SKILLZ_CONFIG" | head -n 1)"
-        BRANCH="${BRANCH:-skillz-build}"
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-          git fetch origin "$BRANCH"
-          git switch --force-create "$BRANCH" "origin/$BRANCH"
-          git rm -r --ignore-unmatch .
-        else
-          git switch --orphan "$BRANCH"
-          git rm -r --ignore-unmatch .
-        fi
-        cp -a "$SKILLZ_BUILD_OUTPUT"/. .
-        # Plugin repositories commonly ignore harness-local dot directories.
-        # These are the generated marketplace catalogs, so stage them explicitly
-        # without force-adding unrelated ignored workspace state such as .skillz/.
-        git add --all
-        for path in .claude-plugin .agents claude codex package.json package-lock.json npm-shrinkwrap.json dist README.md LICENSE opencode.json scripts skills agents commands tools; do
-          if [ -e "$path" ]; then git add --force -- "$path"; fi
-        done
-        git commit --allow-empty -m "build(skillz): ${GITHUB_SHA}"
-        git push origin "HEAD:refs/heads/$BRANCH"
+        cargo run --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" -- publish --config "$SKILLZ_CONFIG"
