@@ -351,7 +351,10 @@ pub fn init(args: &InitArgs) -> Result<()> {
     )
     .with_context(|| format!("write {}", config_path.display()))?;
     fs::create_dir_all(workflow_path.parent().expect("workflow parent"))?;
-    fs::write(&workflow_path, workflow_template())?;
+    fs::write(
+        &workflow_path,
+        workflow_template(DEFAULT_ACTION_REF, DEFAULT_TOOLCHAIN_REF),
+    )?;
     append_gitignore(&cwd.join(".gitignore"))?;
     fs::write(
         cwd.join("INSTALL.md"),
@@ -800,8 +803,13 @@ fn install_doc(config: &Config, repository: Option<String>) -> String {
     );
     format!("{install}{compatibility}")
 }
-fn workflow_template() -> &'static str {
-    r#"name: Skillz builds
+const DEFAULT_ACTION_REF: &str = "v1";
+/// Full commit SHA of dtolnay/rust-toolchain (v1 tag); never a moving ref.
+const DEFAULT_TOOLCHAIN_REF: &str = "1482605bfc5719782e1267fd0c0cc350fe7646b8";
+
+fn workflow_template(action_ref: &str, toolchain_ref: &str) -> String {
+    format!(
+        r#"name: Skillz builds
 on:
   push:
     branches: [main]
@@ -815,7 +823,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dylanOshima/skillz@v1
+      - uses: dtolnay/rust-toolchain@{toolchain_ref}
+        with:
+          toolchain: stable
+      - uses: dylanOshima/skillz@{action_ref}
         with:
           mode: build
           output: .skillz/build
@@ -826,16 +837,22 @@ jobs:
   publish:
     if: github.event_name == 'push'
     needs: build
+    concurrency:
+      group: skillz-publish
+      cancel-in-progress: true
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dylanOshima/skillz@v1
+      - uses: dtolnay/rust-toolchain@{toolchain_ref}
+        with:
+          toolchain: stable
+      - uses: dylanOshima/skillz@{action_ref}
         with:
           mode: publish
-          output: .skillz/build
 "#
+    )
 }
 
 #[cfg(test)]
@@ -1506,5 +1523,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("SHA256SUMS"), "{err}");
+    }
+
+    #[test]
+    fn workflow_template_has_concurrency_and_pinned_refs() {
+        let sha_a = "a".repeat(40);
+        let sha_t = "b".repeat(40);
+        let w = workflow_template(&sha_a, &sha_t);
+        assert!(w.contains("group: skillz-publish"));
+        assert!(w.contains("cancel-in-progress: true"));
+        assert!(w.contains(&format!("dylanOshima/skillz@{sha_a}")));
+        assert!(w.contains(&format!("dtolnay/rust-toolchain@{sha_t}")));
+        serde_yaml::from_str::<serde_yaml::Value>(&w).unwrap();
+    }
+
+    #[test]
+    fn action_yml_uses_cargo_publish_without_sed() {
+        let a = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/action.yml")).unwrap();
+        assert!(a.contains("-- publish"));
+        assert!(!a.contains("sed "));
+        assert!(!a.contains("--force"));
+        assert!(!a.contains("rust-toolchain@stable"));
+        serde_yaml::from_str::<serde_yaml::Value>(&a).unwrap();
     }
 }
