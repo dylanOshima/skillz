@@ -1161,7 +1161,7 @@ impl SubmoduleCheckout {
                     .to_string()
             }
             Self::Only(paths) => format!(
-                "      - uses: actions/checkout@v4\n      - run: git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- {}",
+                "      - uses: actions/checkout@v4\n      - run: \"git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- {}\"",
                 paths.join(" ")
             ),
         }
@@ -1974,7 +1974,7 @@ mod tests {
         let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
         assert!(!wf.contains("submodules: recursive"), "{wf}");
         assert_eq!(
-            wf.matches("      - run: git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- pool-party\n")
+            wf.matches("      - run: \"git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- pool-party\"\n")
                 .count(),
             2,
             "{wf}"
