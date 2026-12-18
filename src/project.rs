@@ -33,12 +33,50 @@ struct Config {
     version: u32,
     source: Harness,
     targets: Vec<Harness>,
-    plugin: Plugin,
-    paths: Paths,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marketplace: Option<Marketplace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paths: Option<Paths>,
     #[serde(default)]
     publish: Publish,
     #[serde(default)]
     policy: Policy,
+}
+
+impl Config {
+    /// Single-plugin section; `validate_config` guarantees it is present
+    /// whenever `marketplace:` is absent.
+    fn plugin(&self) -> &Plugin {
+        self.plugin
+            .as_ref()
+            .expect("plugin section is validated before use")
+    }
+    fn paths(&self) -> &Paths {
+        self.paths
+            .as_ref()
+            .expect("paths section is validated before use")
+    }
+}
+
+/// Marketplace mode (spec 3): every catalog entry is built as one plugin.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Marketplace {
+    name: String,
+    catalog: PathBuf,
+    #[serde(default)]
+    plugins: BTreeMap<String, PluginOverride>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PluginOverride {
+    #[serde(default)]
+    exclude_targets: Vec<Harness>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -326,18 +364,19 @@ pub fn init(args: &InitArgs) -> Result<()> {
         version: 1,
         source: args.source,
         targets: vec![Harness::Claude, Harness::Codex, Harness::Opencode],
-        plugin: Plugin {
+        marketplace: None,
+        plugin: Some(Plugin {
             name: name.clone(),
             description: args
                 .description
                 .clone()
                 .unwrap_or_else(|| format!("{} cross-harness plugin", name)),
             marketplace: Some(format!("{}-skillz", name)),
-        },
-        paths: Paths {
+        }),
+        paths: Some(Paths {
             source: args.source_path.clone(),
             skills,
-        },
+        }),
         publish: Publish {
             branch: default_branch(),
         },
@@ -504,17 +543,20 @@ pub(crate) fn build_tree(
     )
     .with_context(|| format!("parse {}", config_path.display()))?;
     validate_config(&config, cwd)?;
+    if config.marketplace.is_some() {
+        bail!("marketplace mode builds are not implemented yet");
+    }
     enforce_release_tag_policy(&config.policy.unsupported, env.ref_type.as_deref())?;
     let output = absolute(&cwd, output);
-    if output == cwd || output == cwd.join(&config.paths.source) {
+    if output == cwd || output == cwd.join(&config.paths().source) {
         bail!("output directory must not overlap the project or source directory")
     }
     if output.exists() {
         fs::remove_dir_all(&output).with_context(|| format!("clear {}", output.display()))?;
     }
     fs::create_dir_all(&output)?;
-    let source = cwd.join(&config.paths.source);
-    let skills = config.paths.skills.as_ref().map(|p| cwd.join(p));
+    let source = cwd.join(&config.paths().source);
+    let skills = config.paths().skills.as_ref().map(|p| cwd.join(p));
     let mut per_target = Vec::new();
     for target in &config.targets {
         // OpenCode V1 installs Git packages from the repository root. Keeping the
@@ -609,12 +651,12 @@ fn render_skill_plugin(
         portable_target(harness)
     };
     let description = suffixed_description(
-        &config.plugin.description,
+        &config.plugin().description,
         &record,
         &config.policy.unsupported,
     )
-    .unwrap_or_else(|| config.plugin.description.clone());
-    let manifest = serde_json::json!({ "name": config.plugin.name, "description": description, "skills": "./skills" });
+    .unwrap_or_else(|| config.plugin().description.clone());
+    let manifest = serde_json::json!({ "name": config.plugin().name, "description": description, "skills": "./skills" });
     fs::create_dir_all(target.join(manifest_dir))?;
     fs::write(
         target.join(manifest_dir).join("plugin.json"),
@@ -630,7 +672,7 @@ fn render_opencode_shell(
 ) -> Result<TargetReport> {
     let skills = skills.context("paths.skills is required to build an OpenCode output")?;
     copy_dir(skills, &target.join("skills"), &BTreeSet::new())?;
-    let package = serde_json::json!({ "name": format!("opencode-{}", config.plugin.name), "version": "0.0.0-skillz", "type": "module", "files": ["skills"], "skillz": { "generated": true } });
+    let package = serde_json::json!({ "name": format!("opencode-{}", config.plugin().name), "version": "0.0.0-skillz", "type": "module", "files": ["skills"], "skillz": { "generated": true } });
     fs::write(
         target.join("package.json"),
         serde_json::to_string_pretty(&package)?,
@@ -689,10 +731,10 @@ fn copy_opencode(source: &Path, target: &Path) -> Result<()> {
 
 fn write_marketplaces(config: &Config, per_target: &[TargetReport], output: &Path) -> Result<()> {
     let marketplace = config
-        .plugin
+        .plugin()
         .marketplace
         .clone()
-        .unwrap_or_else(|| format!("{}-skillz", config.plugin.name));
+        .unwrap_or_else(|| format!("{}-skillz", config.plugin().name));
     fs::create_dir_all(output.join(".claude-plugin"))?;
     fs::create_dir_all(output.join(".agents/plugins"))?;
     // Each catalog entry describes the target it points at, so it carries
@@ -702,20 +744,20 @@ fn write_marketplaces(config: &Config, per_target: &[TargetReport], output: &Pat
         .find(|record| record.harness == "claude")
         .and_then(|record| {
             suffixed_description(
-                &config.plugin.description,
+                &config.plugin().description,
                 record,
                 &config.policy.unsupported,
             )
         })
-        .unwrap_or_else(|| config.plugin.description.clone());
-    let claude = serde_json::json!({"name": marketplace, "owner": {"name": "Skillz"}, "plugins": [{"name": config.plugin.name, "description": claude_description, "source": "./claude"}]});
-    let mut codex_plugin = serde_json::json!({"name": config.plugin.name, "source": {"source": "local", "path": "./codex"}});
+        .unwrap_or_else(|| config.plugin().description.clone());
+    let claude = serde_json::json!({"name": marketplace, "owner": {"name": "Skillz"}, "plugins": [{"name": config.plugin().name, "description": claude_description, "source": "./claude"}]});
+    let mut codex_plugin = serde_json::json!({"name": config.plugin().name, "source": {"source": "local", "path": "./codex"}});
     if let Some(description) = per_target
         .iter()
         .find(|record| record.harness == "codex")
         .and_then(|record| {
             suffixed_description(
-                &config.plugin.description,
+                &config.plugin().description,
                 record,
                 &config.policy.unsupported,
             )
@@ -787,7 +829,20 @@ fn validate_config(config: &Config, cwd: &Path) -> Result<()> {
     if config.version != 1 {
         bail!("unsupported skillz config version: {}", config.version)
     }
-    validate_name(&config.plugin.name)?;
+    match (&config.plugin, &config.marketplace) {
+        (Some(_), Some(_)) => bail!("plugin and marketplace are mutually exclusive; set only one"),
+        (None, None) => bail!("one of plugin or marketplace is required"),
+        _ => {}
+    }
+    if let Some(plugin) = &config.plugin {
+        validate_name(&plugin.name)?;
+        if config.paths.is_none() {
+            bail!("paths is required when plugin is set");
+        }
+    }
+    if let Some(m) = &config.marketplace {
+        validate_marketplace(m, &config.targets)?;
+    }
     if config.targets.is_empty() {
         bail!("targets must not be empty")
     }
@@ -797,11 +852,39 @@ fn validate_config(config: &Config, cwd: &Path) -> Result<()> {
             config.policy.unsupported
         )
     }
-    if !cwd.join(&config.paths.source).is_dir() {
+    if let Some(paths) = &config.paths
+        && !cwd.join(&paths.source).is_dir()
+    {
         bail!(
             "source path not found: {}",
-            cwd.join(&config.paths.source).display()
+            cwd.join(&paths.source).display()
         )
+    }
+    Ok(())
+}
+
+fn validate_marketplace(m: &Marketplace, targets: &[Harness]) -> Result<()> {
+    if m.name.is_empty() {
+        bail!("marketplace.name must not be empty");
+    }
+    if m.catalog.as_os_str().is_empty() {
+        bail!("marketplace.catalog is required");
+    }
+    for (name, over) in &m.plugins {
+        if over.exclude_targets.is_empty() {
+            continue;
+        }
+        for t in &over.exclude_targets {
+            if !targets.contains(t) {
+                bail!(
+                    "marketplace.plugins.{name}.exclude_targets names \"{}\", which is not in targets",
+                    t.as_str()
+                );
+            }
+        }
+        if over.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            bail!("marketplace.plugins.{name}.reason is required when exclude_targets is set");
+        }
     }
     Ok(())
 }
@@ -886,20 +969,20 @@ fn install_doc(config: &Config, repository: Option<String>) -> String {
     let repository = repository.unwrap_or_else(|| "OWNER/REPO".to_string());
     let install = format!(
         "# Install {}\n\nAfter the first push, install the generated build from the `{}` branch.\n\n- Claude: `claude plugin marketplace add {}@{}` then `claude plugin install {}@{}`\n- Codex: `codex plugin marketplace add {} --ref {}` then `codex plugin add {}@{}`.\n- OpenCode: run `mkdir -p \"$HOME/.config/opencode/plugins\" && git clone --depth 1 --branch {} https://github.com/{}.git \"$HOME/.config/opencode/plugins/{}\"`, then `opencode plugin \"file://$HOME/.config/opencode/plugins/{}\" --global`. OpenCode's Git-package installer currently fails for this class of dependency; the checked-out generated branch is its supported file-plugin input.\n",
-        config.plugin.name,
+        config.plugin().name,
         config.publish.branch,
         repository,
         config.publish.branch,
-        config.plugin.name,
-        config.plugin.marketplace.clone().unwrap_or_default(),
+        config.plugin().name,
+        config.plugin().marketplace.clone().unwrap_or_default(),
         repository,
         config.publish.branch,
-        config.plugin.name,
-        config.plugin.marketplace.clone().unwrap_or_default(),
+        config.plugin().name,
+        config.plugin().marketplace.clone().unwrap_or_default(),
         config.publish.branch,
         repository,
-        config.plugin.name,
-        config.plugin.name,
+        config.plugin().name,
+        config.plugin().name,
     );
     // Static Compatibility block (spec §2): explains the tiers and links the
     // report that carries the current build's per-target state.
@@ -1700,5 +1783,94 @@ mod tests {
         refresh_in(dir.path(), None, Some(sha), || bail!("down")).unwrap();
         let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
         assert!(wf.contains(sha));
+    }
+    const DRO_MARKETPLACE_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex]\nmarketplace:\n  name: dylanoshimas-skills\n  catalog: .claude-plugin/marketplace.json\n  plugins:\n    afk:     { exclude_targets: [codex], reason: \"resumes the Claude CLI after usage-limit reset\" }\n    chronos: { exclude_targets: [codex], reason: \"schedules claude -p and uses CronCreate\" }\npublish:\n  branch: skillz-build\npolicy:\n  unsupported: error\n";
+
+    fn marketplace_err(yaml: &str) -> String {
+        let tmp = tempdir().unwrap();
+        match serde_yaml::from_str::<Config>(yaml) {
+            Err(e) => e.to_string(),
+            Ok(c) => validate_config(&c, tmp.path()).unwrap_err().to_string(),
+        }
+    }
+
+    #[test]
+    fn spec_marketplace_config_parses_and_validates_without_paths() {
+        let tmp = tempdir().unwrap();
+        let config: Config = serde_yaml::from_str(DRO_MARKETPLACE_CONFIG).unwrap();
+        validate_config(&config, tmp.path()).unwrap();
+        let m = config.marketplace.unwrap();
+        assert_eq!(m.name, "dylanoshimas-skills");
+        assert_eq!(m.plugins["afk"].exclude_targets, vec![Harness::Codex]);
+    }
+
+    #[test]
+    fn plugin_and_marketplace_together_fail_validation() {
+        let yaml = format!(
+            "{DRO_MARKETPLACE_CONFIG}plugin:\n  name: example\n  description: Example\npaths:\n  source: .\n"
+        );
+        let err = marketplace_err(&yaml);
+        assert!(
+            err.contains("plugin")
+                && err.contains("marketplace")
+                && err.contains("mutually exclusive"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn neither_plugin_nor_marketplace_fails_validation() {
+        let err = marketplace_err("version: 1\nsource: claude\ntargets: [claude]\n");
+        assert!(
+            err.contains("plugin") && err.contains("marketplace"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plugin_without_paths_fails_validation_naming_paths() {
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude]\nplugin:\n  name: example\n  description: Example\n",
+        );
+        assert!(err.contains("paths"), "{err}");
+    }
+
+    #[test]
+    fn marketplace_without_catalog_fails_naming_catalog() {
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude]\nmarketplace:\n  name: m\n",
+        );
+        assert!(err.contains("catalog"), "{err}");
+    }
+
+    #[test]
+    fn marketplace_unknown_key_fails_naming_the_key() {
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude]\nmarketplace:\n  name: m\n  catalog: c.json\n  bogus: 1\n",
+        );
+        assert!(err.contains("bogus"), "{err}");
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude]\nmarketplace:\n  name: m\n  catalog: c.json\n  plugins:\n    a: { bogus: 1 }\n",
+        );
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn exclude_targets_without_reason_fails_naming_the_field() {
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude, codex]\nmarketplace:\n  name: m\n  catalog: c.json\n  plugins:\n    afk: { exclude_targets: [codex] }\n",
+        );
+        assert!(err.contains("marketplace.plugins.afk.reason"), "{err}");
+    }
+
+    #[test]
+    fn exclude_targets_naming_target_not_in_targets_fails() {
+        let err = marketplace_err(
+            "version: 1\nsource: claude\ntargets: [claude]\nmarketplace:\n  name: m\n  catalog: c.json\n  plugins:\n    afk: { exclude_targets: [codex], reason: r }\n",
+        );
+        assert!(
+            err.contains("marketplace.plugins.afk.exclude_targets") && err.contains("codex"),
+            "{err}"
+        );
     }
 }
