@@ -43,6 +43,27 @@ pub fn convert_agents(plugin: &str, agents_dir: &Path) -> Result<(Vec<AgentOutpu
     Ok((outputs, diags))
 }
 
+/// Apply the Codex text transforms (plugin-root rewrite, subagent ref rewrite)
+/// to each converted agent's `developer_instructions`.
+pub fn apply_text_transforms(outputs: &mut [AgentOutput], plugin: &str, agent_names: &[&str]) -> Result<()> {
+    for out in outputs {
+        let table: toml::Table = toml::from_str(&out.toml)
+            .with_context(|| format!("re-parsing {}", out.file_name))?;
+        let field = |k: &str| table.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+        let body = rewrite_subagent_refs(
+            &super::plugin_root::rewrite_agent(field("developer_instructions")),
+            plugin,
+            agent_names,
+        );
+        out.toml = toml::to_string(&CodexAgent {
+            name: field("name"),
+            description: field("description"),
+            developer_instructions: &body,
+        })?;
+    }
+    Ok(())
+}
+
 /// Convert one agent markdown source. `file` is used only for diagnostics.
 pub fn convert_agent(
     plugin: &str,
@@ -240,6 +261,21 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Info);
         assert!(diags[0].message.contains("model, tools, color"));
+    }
+
+    #[test]
+    fn transforms_apply_to_agent_instructions() {
+        let src = "---\nname: a\ndescription: d\n---\nRun ${CLAUDE_PLUGIN_ROOT}/scripts/x.sh\nsubagent_type: \"p:worker\"\n";
+        let (out, _) = convert_agent("p", Path::new("a.md"), "a", src).unwrap();
+        let mut outs = vec![out];
+        apply_text_transforms(&mut outs, "p", &["worker"]).unwrap();
+        let v: toml::Table = toml::from_str(&outs[0].toml).unwrap();
+        let di = v["developer_instructions"].as_str().unwrap();
+        assert!(di.contains("<plugin-root>/scripts/x.sh"));
+        assert!(di.contains("agent_type: \"p-worker\""));
+        assert!(!di.contains("CLAUDE_PLUGIN_ROOT") && !di.contains("subagent_type"));
+        assert!(di.contains("contains the agents/ folder"));
+        assert_eq!(v["name"].as_str().unwrap(), "p-a");
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn render(plugin_dir: &Path, out: &Path, plugin_name: &str) -> Result<Vec<Di
     commands::convert(&plugin_dir.join("commands"), &skills_out, &mut diags)?;
 
     let agents_dir = plugin_dir.join("agents");
-    let agent_outputs = if agents_dir.is_dir() {
+    let mut agent_outputs = if agents_dir.is_dir() {
         let (outputs, d) = agents::convert_agents(plugin_name, &agents_dir)?;
         diags.extend(d);
         outputs
@@ -61,10 +61,12 @@ pub fn render(plugin_dir: &Path, out: &Path, plugin_name: &str) -> Result<Vec<Di
         Vec::new()
     };
     let prefix = format!("{plugin_name}-");
-    let agent_names: Vec<&str> = agent_outputs
+    let agent_names: Vec<String> = agent_outputs
         .iter()
-        .filter_map(|a| a.file_name.strip_prefix(&prefix)?.strip_suffix(".toml"))
+        .filter_map(|a| Some(a.file_name.strip_prefix(&prefix)?.strip_suffix(".toml")?.to_string()))
         .collect();
+    let agent_names: Vec<&str> = agent_names.iter().map(String::as_str).collect();
+    agents::apply_text_transforms(&mut agent_outputs, plugin_name, &agent_names)?;
 
     let mut md_files = Vec::new();
     collect_md(out, &mut md_files)?;

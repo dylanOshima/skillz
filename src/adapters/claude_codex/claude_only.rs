@@ -23,8 +23,17 @@ pub fn scan(out_dir: &Path, plugin: &str, diags: &mut Vec<Diagnostic>) -> Result
     let mut files = Vec::new();
     collect_md(out_dir, &mut files)?;
     for file in files {
-        let text =
+        let raw =
             fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+        // Agent TOMLs escape newlines; scan the decoded instructions instead.
+        let text = if file.extension().is_some_and(|x| x == "toml") {
+            toml::from_str::<toml::Table>(&raw)
+                .ok()
+                .and_then(|t| t.get("developer_instructions")?.as_str().map(str::to_string))
+                .unwrap_or(raw)
+        } else {
+            raw
+        };
         let rel = file.strip_prefix(out_dir).unwrap_or(&file);
         for (idx, line) in text.lines().enumerate() {
             for token in TOKENS {
@@ -56,7 +65,7 @@ fn collect_md(dir: &Path, acc: &mut Vec<PathBuf>) -> Result<()> {
         let ft = e.file_type()?;
         if ft.is_dir() {
             collect_md(&p, acc)?;
-        } else if ft.is_file() && p.extension().is_some_and(|x| x == "md") {
+        } else if ft.is_file() && p.extension().is_some_and(|x| x == "md" || (x == "toml" && p.parent().is_some_and(|d| d.ends_with("agents")))) {
             acc.push(p);
         }
     }
@@ -134,6 +143,22 @@ mod tests {
         assert_eq!(lines[2].0, 7);
         assert!(diags.iter().all(|d| d.severity == Severity::Error));
         assert_eq!(lines[0].1, "create overrides/codex/skills/s/SKILL.md");
+    }
+
+    #[test]
+    fn scans_agent_toml_instructions() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out");
+        let body = toml::to_string(&toml::toml! {
+            developer_instructions = "plain\nCall AskUserQuestion now\n"
+        })
+        .unwrap();
+        write(&out.join("agents/p-a.toml"), &body);
+        let mut diags = Vec::new();
+        scan(&out, "p", &mut diags).unwrap();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert!(diags[0].message.contains("line 2"));
     }
 
     #[test]
