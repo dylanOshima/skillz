@@ -102,6 +102,25 @@ fn portable_target(harness: Harness) -> TargetReport {
     }
 }
 
+/// Degradation suffix (spec §2): appended to generated Claude/Codex
+/// `plugin.json` and marketplace catalog descriptions when an explicit
+/// `warn` policy ships a degraded target, naming the features that target
+/// omits and the report that records them.
+fn degradation_suffix(features: &[&str]) -> String {
+    format!(
+        " (skills-only build: {} omitted — see skillz-report.json)",
+        features.join(", ")
+    )
+}
+
+/// The suffixed description a degraded target publishes under an explicit
+/// `warn` policy (spec §2); `None` for portable targets and `error` builds,
+/// which never carry a suffix.
+fn suffixed_description(base: &str, record: &TargetReport, policy: &str) -> Option<String> {
+    (policy == "warn" && record.compatibility == "degraded")
+        .then(|| format!("{base}{}", degradation_suffix(&record.degraded_features)))
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     version: u32,
@@ -389,7 +408,7 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
         };
         per_target.push(record);
     }
-    write_marketplaces(&config, &output)?;
+    write_marketplaces(&config, &per_target, &output)?;
     let degraded = per_target.iter().any(|t| t.compatibility == "degraded");
     if config.policy.unsupported == "error" && degraded {
         let detail = per_target
@@ -399,6 +418,9 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
             .collect::<Vec<_>>()
             .join("; ");
         bail!("target overrides are required: {detail}");
+    }
+    if config.policy.unsupported == "warn" && degraded {
+        append_readme_compatibility(&output)?;
     }
     let report = Report {
         version: 2,
@@ -436,14 +458,8 @@ fn render_skill_plugin(
         Harness::Codex => ".codex-plugin",
         Harness::Opencode => unreachable!(),
     };
-    fs::create_dir_all(target.join(manifest_dir))?;
-    let manifest = serde_json::json!({ "name": config.plugin.name, "description": config.plugin.description, "skills": "./skills" });
-    fs::write(
-        target.join(manifest_dir).join("plugin.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
-    if config.source == Harness::Opencode {
-        Ok(TargetReport {
+    let record = if config.source == Harness::Opencode {
+        TargetReport {
             harness: harness.as_str(),
             compatibility: "degraded",
             degraded_features: vec!["runtime", "agents", "commands"],
@@ -452,10 +468,23 @@ fn render_skill_plugin(
                 config.source.as_str(),
                 harness.as_str()
             )],
-        })
+        }
     } else {
-        Ok(portable_target(harness))
-    }
+        portable_target(harness)
+    };
+    let description = suffixed_description(
+        &config.plugin.description,
+        &record,
+        &config.policy.unsupported,
+    )
+    .unwrap_or_else(|| config.plugin.description.clone());
+    let manifest = serde_json::json!({ "name": config.plugin.name, "description": description, "skills": "./skills" });
+    fs::create_dir_all(target.join(manifest_dir))?;
+    fs::write(
+        target.join(manifest_dir).join("plugin.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    Ok(record)
 }
 
 fn render_opencode_shell(
@@ -522,7 +551,7 @@ fn copy_opencode(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_marketplaces(config: &Config, output: &Path) -> Result<()> {
+fn write_marketplaces(config: &Config, per_target: &[TargetReport], output: &Path) -> Result<()> {
     let marketplace = config
         .plugin
         .marketplace
@@ -530,8 +559,23 @@ fn write_marketplaces(config: &Config, output: &Path) -> Result<()> {
         .unwrap_or_else(|| format!("{}-skillz", config.plugin.name));
     fs::create_dir_all(output.join(".claude-plugin"))?;
     fs::create_dir_all(output.join(".agents/plugins"))?;
-    let claude = serde_json::json!({"name": marketplace, "owner": {"name": "Skillz"}, "plugins": [{"name": config.plugin.name, "description": config.plugin.description, "source": "./claude"}]});
-    let codex = serde_json::json!({"name": marketplace, "plugins": [{"name": config.plugin.name, "source": {"source": "local", "path": "./codex"}}]});
+    // Each catalog entry describes the target it points at, so it carries
+    // that target's omitted features, never another's (spec §2).
+    let claude_description = per_target
+        .iter()
+        .find(|record| record.harness == "claude")
+        .and_then(|record| suffixed_description(&config.plugin.description, record, &config.policy.unsupported))
+        .unwrap_or_else(|| config.plugin.description.clone());
+    let claude = serde_json::json!({"name": marketplace, "owner": {"name": "Skillz"}, "plugins": [{"name": config.plugin.name, "description": claude_description, "source": "./claude"}]});
+    let mut codex_plugin = serde_json::json!({"name": config.plugin.name, "source": {"source": "local", "path": "./codex"}});
+    if let Some(description) = per_target
+        .iter()
+        .find(|record| record.harness == "codex")
+        .and_then(|record| suffixed_description(&config.plugin.description, record, &config.policy.unsupported))
+    {
+        codex_plugin["description"] = serde_json::Value::String(description);
+    }
+    let codex = serde_json::json!({"name": marketplace, "plugins": [codex_plugin]});
     fs::write(
         output.join(".claude-plugin/marketplace.json"),
         serde_json::to_string_pretty(&claude)?,
@@ -540,6 +584,32 @@ fn write_marketplaces(config: &Config, output: &Path) -> Result<()> {
         output.join(".agents/plugins/marketplace.json"),
         serde_json::to_string_pretty(&codex)?,
     )?;
+    Ok(())
+}
+
+/// Spec §2: an explicit `warn` build appends a `## Compatibility` section
+/// to the generated OpenCode README copy only, pointing readers at the
+/// report that records the degradation; the source README is never
+/// modified. Nothing is appended when no README copy exists (no OpenCode
+/// package was generated from a source README) — workstream C extends the
+/// content, this only adds the mechanism.
+fn append_readme_compatibility(output: &Path) -> Result<()> {
+    let readme = output.join("README.md");
+    if !readme.is_file() {
+        return Ok(());
+    }
+    let old = fs::read_to_string(&readme)
+        .with_context(|| format!("read {}", readme.display()))?;
+    let section = "## Compatibility\n\nThis generated build records each target's compatibility (portable or degraded), the features it omits, and the diagnostics explaining them in [skillz-report.json](skillz-report.json) at the root of this branch.";
+    let separator = if old.is_empty() || old.ends_with("\n\n") {
+        ""
+    } else if old.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    fs::write(&readme, format!("{old}{separator}{section}\n"))
+        .with_context(|| format!("write {}", readme.display()))?;
     Ok(())
 }
 
@@ -667,7 +737,7 @@ fn repository_slug(cwd: &Path) -> Option<String> {
 
 fn install_doc(config: &Config, repository: Option<String>) -> String {
     let repository = repository.unwrap_or_else(|| "OWNER/REPO".to_string());
-    format!(
+    let install = format!(
         "# Install {}\n\nAfter the first push, install the generated build from the `{}` branch.\n\n- Claude: `claude plugin marketplace add {}@{}` then `claude plugin install {}@{}`\n- Codex: `codex plugin marketplace add {} --ref {}` then `codex plugin add {}@{}`.\n- OpenCode: run `mkdir -p \"$HOME/.config/opencode/plugins\" && git clone --depth 1 --branch {} https://github.com/{}.git \"$HOME/.config/opencode/plugins/{}\"`, then `opencode plugin \"file://$HOME/.config/opencode/plugins/{}\" --global`. OpenCode's Git-package installer currently fails for this class of dependency; the checked-out generated branch is its supported file-plugin input.\n",
         config.plugin.name,
         config.publish.branch,
@@ -683,7 +753,16 @@ fn install_doc(config: &Config, repository: Option<String>) -> String {
         repository,
         config.plugin.name,
         config.plugin.name,
-    )
+    );
+    // Static Compatibility block (spec §2): explains the tiers and links the
+    // report that carries the current build's per-target state.
+    let compatibility = format!(
+        "\n## Compatibility\n\nEach generated target is either `portable` (the source's features carry over unchanged) or `degraded` (some features are omitted from that target and require a per-target override). The current build's per-target compatibility, omitted features, and diagnostics are recorded in [`skillz-report.json`](https://github.com/{}/blob/{}/skillz-report.json) at the root of the `{}` branch.\n",
+        repository,
+        config.publish.branch,
+        config.publish.branch
+    );
+    format!("{install}{compatibility}")
 }
 fn workflow_template() -> &'static str {
     r#"name: Skillz builds
@@ -731,6 +810,8 @@ mod tests {
     const OPENCODE_WARN_CONFIG: &str = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n";
     const OPENCODE_DEFAULT_POLICY_CONFIG: &str = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\n";
     const CLAUDE_WARN_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: skills\npolicy:\n  unsupported: warn\n";
+    const CLAUDE_ERROR_PORTABLE_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: skills\n";
+    const OPENCODE_WARN_PORTABLE_ONLY_CONFIG: &str = "version: 1\nsource: opencode\ntargets: [opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: warn\n";
 
     fn scaffold_opencode_source(root: &Path) {
         fs::create_dir_all(root.join("dist/skills/example")).unwrap();
@@ -741,6 +822,21 @@ mod tests {
         .unwrap();
         fs::write(root.join("dist/index.js"), "export {};\n").unwrap();
         fs::write(root.join("package.json"), "{\"name\":\"example\"}").unwrap();
+    }
+
+    fn scaffold_claude_source(root: &Path) {
+        fs::create_dir_all(root.join("skills/example")).unwrap();
+        fs::write(
+            root.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: test\n---\n",
+        )
+        .unwrap();
+    }
+
+    fn write_source_readme(root: &Path) -> String {
+        let readme = "# Example\n\nSource readme.\n";
+        fs::write(root.join("README.md"), readme).unwrap();
+        readme.to_string()
     }
 
     fn write_config(root: &Path, yaml: &str) {
@@ -761,6 +857,10 @@ mod tests {
     fn read_report(root: &Path) -> serde_json::Value {
         serde_json::from_str(&fs::read_to_string(root.join("out/skillz-report.json")).unwrap())
             .unwrap()
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
     fn git(root: &Path, args: &[&str]) -> String {
@@ -808,6 +908,121 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(root.join("out/package.json")).unwrap())
                 .unwrap();
         assert!(package.get("devDependencies").is_none());
+    }
+
+    #[test]
+    fn warn_build_suffixes_manifest_and_marketplace_descriptions_with_omitted_features() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let expected = "Example (skills-only build: runtime, agents, commands omitted — see skillz-report.json)";
+        let claude = read_json(&root.join("out/claude/.claude-plugin/plugin.json"));
+        assert_eq!(claude["description"].as_str().unwrap(), expected);
+        let codex = read_json(&root.join("out/codex/.codex-plugin/plugin.json"));
+        assert_eq!(codex["description"].as_str().unwrap(), expected);
+        let claude_marketplace = read_json(&root.join("out/.claude-plugin/marketplace.json"));
+        assert_eq!(
+            claude_marketplace["plugins"][0]["description"]
+                .as_str()
+                .unwrap(),
+            expected
+        );
+        let codex_marketplace = read_json(&root.join("out/.agents/plugins/marketplace.json"));
+        assert_eq!(
+            codex_marketplace["plugins"][0]["description"]
+                .as_str()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn portable_warn_targets_carry_no_description_suffix() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_claude_source(root);
+        write_config(root, CLAUDE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let claude = read_json(&root.join("out/claude/.claude-plugin/plugin.json"));
+        assert_eq!(claude["description"].as_str().unwrap(), "Example");
+        let codex = read_json(&root.join("out/codex/.codex-plugin/plugin.json"));
+        assert_eq!(codex["description"].as_str().unwrap(), "Example");
+        let claude_marketplace = read_json(&root.join("out/.claude-plugin/marketplace.json"));
+        assert_eq!(
+            claude_marketplace["plugins"][0]["description"]
+                .as_str()
+                .unwrap(),
+            "Example"
+        );
+        let codex_marketplace = read_json(&root.join("out/.agents/plugins/marketplace.json"));
+        assert!(codex_marketplace["plugins"][0].get("description").is_none());
+    }
+
+    #[test]
+    fn error_policy_portable_build_carries_no_description_suffix() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_claude_source(root);
+        write_config(root, CLAUDE_ERROR_PORTABLE_CONFIG);
+        build_local(root).unwrap();
+        let claude = read_json(&root.join("out/claude/.claude-plugin/plugin.json"));
+        assert_eq!(claude["description"].as_str().unwrap(), "Example");
+        let claude_marketplace = read_json(&root.join("out/.claude-plugin/marketplace.json"));
+        assert_eq!(
+            claude_marketplace["plugins"][0]["description"]
+                .as_str()
+                .unwrap(),
+            "Example"
+        );
+        let codex_marketplace = read_json(&root.join("out/.agents/plugins/marketplace.json"));
+        assert!(codex_marketplace["plugins"][0].get("description").is_none());
+    }
+
+    #[test]
+    fn install_doc_contains_compatibility_block_linking_the_report() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npublish:\n  branch: skillz-build\npolicy:\n  unsupported: warn\n";
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        let doc = install_doc(&config, Some("owner/repo".into()));
+        assert!(doc.contains("## Compatibility"), "{doc}");
+        assert!(doc.contains("portable"), "{doc}");
+        assert!(doc.contains("degraded"), "{doc}");
+        assert!(
+            doc.contains("https://github.com/owner/repo/blob/skillz-build/skillz-report.json"),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn warn_build_appends_compatibility_section_to_generated_readme_only() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        let source_readme = write_source_readme(root);
+        write_config(root, OPENCODE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let generated = fs::read_to_string(root.join("out/README.md")).unwrap();
+        assert!(generated.starts_with(&source_readme), "{generated}");
+        assert!(generated.contains("## Compatibility"), "{generated}");
+        assert!(generated.contains("skillz-report.json"), "{generated}");
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            source_readme,
+            "the source README must never be modified"
+        );
+    }
+
+    #[test]
+    fn portable_warn_build_appends_no_readme_section() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_opencode_source(root);
+        let source_readme = write_source_readme(root);
+        write_config(root, OPENCODE_WARN_PORTABLE_ONLY_CONFIG);
+        build_local(root).unwrap();
+        let generated = fs::read_to_string(root.join("out/README.md")).unwrap();
+        assert_eq!(generated, source_readme);
     }
 
     #[test]
