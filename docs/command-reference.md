@@ -60,7 +60,7 @@ marketplace:
     afk:
       exclude_targets: [codex]       # targets in `targets` to skip for this plugin
       reason: "resumes the Claude CLI after usage-limit reset"   # required with exclude_targets
-    submodules: [pool-party]       # optional; CI checks out only these submodule paths (default: all, recursive)
+  submodules: [pool-party]          # optional; CI checks out only these submodule paths (default: all, recursive)
 ```
 
 Unknown keys are rejected, naming the key. Marketplace mode requires
