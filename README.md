@@ -93,6 +93,7 @@ name the plugin, file and remedy.
 |---|---|---|
 | `skills/**` | copied | none |
 | `scripts/ assets/ lib/ vendor/ references/ templates/ examples/` | copied to the plugin root | none |
+| any other top-level dir referenced as `${CLAUDE_PLUGIN_ROOT}/<dir>/` in skills/**/*.md or hooks/hooks.json | copied to the plugin root (missing dir: Info diagnostic) | none |
 | `hooks/hooks.json` | translated into `.codex-plugin/plugin.json` `hooks`; `command` and `mcp_tool` hooks pass through unchanged (`CLAUDE_PLUGIN_ROOT` is honored by Codex) | error for an unsupported hook `type` (for example `prompt`) or an event outside Codex's set |
 | `${CLAUDE_PLUGIN_ROOT}` in `.md` files | rewritten to `<plugin-root>`, with a one-line preamble after the frontmatter giving the root relative to the file | none |
 | `agents/*.md` | `agents/<plugin>-<agent>.toml` (`name`, `description` with `<example>` blocks stripped, `developer_instructions` from the body); `model`, `tools` and `color` are dropped | info listing dropped fields |
