@@ -47,6 +47,27 @@ policy:
   unsupported: error              # error (default) | warn
 ```
 
+### Marketplace keys
+
+Use `marketplace:` instead of `plugin:` for a marketplace root. The two are
+mutually exclusive, and one of them is required.
+
+```yaml
+marketplace:
+  name: dylanoshimas-skills          # required, non-empty
+  catalog: .claude-plugin/marketplace.json   # required; plugins[] with name + source
+  plugins:                           # optional, keyed by catalog plugin name
+    afk:
+      exclude_targets: [codex]       # targets in `targets` to skip for this plugin
+      reason: "resumes the Claude CLI after usage-limit reset"   # required with exclude_targets
+```
+
+Unknown keys are rejected, naming the key. Marketplace mode requires
+`source: claude` and does not accept `opencode` as a target. Per-plugin Codex
+overrides live in `<plugin>/overrides/codex/` and are documented in the README
+under [Marketplace mode](../README.md#marketplace-mode), together with the
+Claude to Codex mapping table and the native `.codex-plugin/plugin.json` path.
+
 ## `skillz build`
 
 Render all enabled harness packages from the configured source tree.
