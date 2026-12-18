@@ -19,6 +19,18 @@ pub fn rewrite(markdown: &str, depth: usize) -> String {
     out
 }
 
+/// Like [`rewrite`] for an agent body (no frontmatter): the preamble goes first
+/// and explains how to resolve the plugin root from the installed agent file.
+pub fn rewrite_agent(body: &str) -> String {
+    if !body.contains(TOKEN) {
+        return body.to_string();
+    }
+    format!(
+        "{REPLACEMENT} is the plugin directory that contains the agents/ folder this agent file is installed from (resolve ~/.codex/agents/<name>.toml's symlink).\n{}",
+        body.replace(TOKEN, REPLACEMENT)
+    )
+}
+
 /// Byte offset just past the closing `---` line of a leading YAML frontmatter block.
 fn frontmatter_end(markdown: &str) -> Option<usize> {
     let mut lines = markdown.split_inclusive('\n');
