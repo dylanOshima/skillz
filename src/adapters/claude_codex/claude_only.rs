@@ -29,7 +29,11 @@ pub fn scan(out_dir: &Path, plugin: &str, diags: &mut Vec<Diagnostic>) -> Result
         let text = if file.extension().is_some_and(|x| x == "toml") {
             toml::from_str::<toml::Table>(&raw)
                 .ok()
-                .and_then(|t| t.get("developer_instructions")?.as_str().map(str::to_string))
+                .and_then(|t| {
+                    t.get("developer_instructions")?
+                        .as_str()
+                        .map(str::to_string)
+                })
                 .unwrap_or(raw)
         } else {
             raw
@@ -65,7 +69,11 @@ fn collect_md(dir: &Path, acc: &mut Vec<PathBuf>) -> Result<()> {
         let ft = e.file_type()?;
         if ft.is_dir() {
             collect_md(&p, acc)?;
-        } else if ft.is_file() && p.extension().is_some_and(|x| x == "md" || (x == "toml" && p.parent().is_some_and(|d| d.ends_with("agents")))) {
+        } else if ft.is_file()
+            && p.extension().is_some_and(|x| {
+                x == "md" || (x == "toml" && p.parent().is_some_and(|d| d.ends_with("agents")))
+            })
+        {
             acc.push(p);
         }
     }

@@ -97,10 +97,7 @@ fn referenced_dirs(text: &str) -> BTreeSet<String> {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
                 .unwrap_or(rest.len());
             let name = &rest[..end];
-            if rest[end..].starts_with('/')
-                && !name.is_empty()
-                && !name.starts_with('.')
-            {
+            if rest[end..].starts_with('/') && !name.is_empty() && !name.starts_with('.') {
                 found.insert(name.to_string());
             }
         }

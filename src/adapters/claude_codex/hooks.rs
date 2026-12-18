@@ -133,7 +133,8 @@ mod tests {
 
     #[test]
     fn unknown_event_errors() {
-        let v = json!({"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "x"}]}]}});
+        let v =
+            json!({"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "x"}]}]}});
         let (out, d) = run(&v);
         assert_eq!(d.len(), 1);
         assert!(d[0].message.contains("SessionEnd") && d[0].message.contains("command"));

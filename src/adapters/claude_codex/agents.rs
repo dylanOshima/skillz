@@ -36,7 +36,10 @@ pub fn codex_agent_name(plugin: &str, agent: &str) -> String {
 }
 
 /// Convert every `*.md` in `agents_dir`. Returns outputs sorted by file name.
-pub fn convert_agents(plugin: &str, agents_dir: &Path) -> Result<(Vec<AgentOutput>, Vec<Diagnostic>)> {
+pub fn convert_agents(
+    plugin: &str,
+    agents_dir: &Path,
+) -> Result<(Vec<AgentOutput>, Vec<Diagnostic>)> {
     let mut paths: Vec<PathBuf> = fs::read_dir(agents_dir)
         .with_context(|| format!("reading {}", agents_dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -46,8 +49,12 @@ pub fn convert_agents(plugin: &str, agents_dir: &Path) -> Result<(Vec<AgentOutpu
     let mut outputs = Vec::new();
     let mut diags = Vec::new();
     for path in paths {
-        let src = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let src =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let (out, d) = convert_agent(plugin, &path, stem, &src)?;
         outputs.push(out);
         diags.extend(d);
@@ -57,10 +64,14 @@ pub fn convert_agents(plugin: &str, agents_dir: &Path) -> Result<(Vec<AgentOutpu
 
 /// Apply the Codex text transforms (plugin-root rewrite, subagent ref rewrite)
 /// to each converted agent's `developer_instructions`.
-pub fn apply_text_transforms(outputs: &mut [AgentOutput], plugin: &str, agent_names: &[&str]) -> Result<()> {
+pub fn apply_text_transforms(
+    outputs: &mut [AgentOutput],
+    plugin: &str,
+    agent_names: &[&str],
+) -> Result<()> {
     for out in outputs {
-        let table: toml::Table = toml::from_str(&out.toml)
-            .with_context(|| format!("re-parsing {}", out.file_name))?;
+        let table: toml::Table =
+            toml::from_str(&out.toml).with_context(|| format!("re-parsing {}", out.file_name))?;
         let field = |k: &str| table.get(k).and_then(|v| v.as_str()).unwrap_or_default();
         let body = rewrite_subagent_refs(
             &super::plugin_root::rewrite_agent(field("developer_instructions")),
@@ -112,7 +123,11 @@ pub fn convert_agent(
         developer_instructions: body,
     })?;
     Ok((
-        AgentOutput { file_name: format!("{name}.toml"), source_name: agent.to_string(), toml },
+        AgentOutput {
+            file_name: format!("{name}.toml"),
+            source_name: agent.to_string(),
+            toml,
+        },
         diags,
     ))
 }
@@ -139,7 +154,8 @@ fn parse_frontmatter(front: &str) -> std::collections::BTreeMap<String, String> 
     for line in front.lines() {
         let key = line.split_once(':').and_then(|(k, v)| {
             let ok = !k.is_empty()
-                && k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                && k.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
                 && (v.is_empty() || v.starts_with(' '));
             ok.then(|| (k.to_string(), v.trim().to_string()))
         });
@@ -204,7 +220,10 @@ pub fn rewrite_subagent_refs(markdown: &str, plugin: &str, agent_names: &[&str])
         let after = &rest[i + KEY.len()..];
         match match_value(after, plugin, agent_names) {
             Some((agent, consumed)) => {
-                out.push_str(&format!("agent_type: \"{}\"", codex_agent_name(plugin, agent)));
+                out.push_str(&format!(
+                    "agent_type: \"{}\"",
+                    codex_agent_name(plugin, agent)
+                ));
                 rest = &after[consumed..];
             }
             None => {
@@ -246,7 +265,11 @@ fn match_value<'a>(s: &str, plugin: &str, names: &[&'a str]) -> Option<(&'a str,
             consumed += 1;
         }
         None => {
-            if tail.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            if tail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            {
                 return None;
             }
         }
@@ -258,12 +281,18 @@ fn match_value<'a>(s: &str, plugin: &str, names: &[&'a str]) -> Option<(&'a str,
 mod tests {
     use super::*;
 
-    const ORCH: &str = include_str!("../../../tests/fixtures/claude_codex/pool-party-orchestrator.md");
+    const ORCH: &str =
+        include_str!("../../../tests/fixtures/claude_codex/pool-party-orchestrator.md");
 
     #[test]
     fn converts_orchestrator_fixture() {
-        let (out, diags) =
-            convert_agent("pool-party", Path::new("agents/orchestrator.md"), "orchestrator", ORCH).unwrap();
+        let (out, diags) = convert_agent(
+            "pool-party",
+            Path::new("agents/orchestrator.md"),
+            "orchestrator",
+            ORCH,
+        )
+        .unwrap();
         assert_eq!(out.file_name, "pool-party-orchestrator.toml");
         let v: toml::Table = toml::from_str(&out.toml).unwrap();
         assert_eq!(v["name"].as_str().unwrap(), "pool-party-orchestrator");
