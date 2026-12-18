@@ -75,6 +75,18 @@ and `.agents/plugins/marketplace.json` listing only the plugins built for each
 target, and root `codex-agents/` collecting every built Codex plugin's agent TOMLs.
 Marketplace mode requires `source: claude` and does not support `opencode`.
 
+### Submodules in CI
+
+By default the generated workflow checks out every submodule recursively, since
+plugin sources may be submodules. Set `marketplace.submodules` to a list of
+paths to check out only those, for example to keep a private submodule out of CI
+and out of the published build:
+
+```yaml
+marketplace:
+  submodules: [pool-party]
+```
+
 ### Exclusions
 
 `exclude_targets` skips a plugin for the listed targets. `reason` is required

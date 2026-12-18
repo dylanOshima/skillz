@@ -70,6 +70,11 @@ struct Marketplace {
     catalog: PathBuf,
     #[serde(default)]
     plugins: BTreeMap<String, PluginOverride>,
+    /// Submodule paths CI checks out. Unset: every submodule, recursively.
+    /// Set: only these (use it to keep private submodules out of CI and out
+    /// of the published build).
+    #[serde(default)]
+    submodules: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -396,7 +401,11 @@ pub fn init(args: &InitArgs) -> Result<()> {
     fs::create_dir_all(workflow_path.parent().expect("workflow parent"))?;
     fs::write(
         &workflow_path,
-        workflow_template(DEFAULT_ACTION_REF, DEFAULT_TOOLCHAIN_REF, false),
+        workflow_template(
+            DEFAULT_ACTION_REF,
+            DEFAULT_TOOLCHAIN_REF,
+            &SubmoduleCheckout::None,
+        ),
     )?;
     append_gitignore(&cwd.join(".gitignore"))?;
     fs::write(
@@ -509,7 +518,7 @@ fn refresh_in(
         workflow_template(
             &action_ref,
             DEFAULT_TOOLCHAIN_REF,
-            config.marketplace.is_some(),
+            &SubmoduleCheckout::for_config(&config),
         ),
     )?;
     fs::write(
@@ -992,6 +1001,19 @@ fn validate_marketplace(m: &Marketplace, targets: &[Harness]) -> Result<()> {
             bail!("marketplace.plugins.{name}.reason is required when exclude_targets is set");
         }
     }
+    if let Some(paths) = &m.submodules {
+        for p in paths {
+            let ok = !p.is_empty()
+                && !p.starts_with('/')
+                && !p.starts_with('-')
+                && !p.split('/').any(|c| c.is_empty() || c == "..")
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+            if !ok {
+                bail!("marketplace.submodules entry \"{p}\" must be a plain relative path");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1109,14 +1131,49 @@ const DEFAULT_ACTION_REF: &str = "v1";
 /// Full commit SHA of dtolnay/rust-toolchain (v1 tag); never a moving ref.
 const DEFAULT_TOOLCHAIN_REF: &str = "d915a31d3cb64096b97269d1c7dd6373c82e7d31";
 
-/// `marketplace` adds a recursive checkout: marketplace plugin sources may be
-/// git submodules.
-fn workflow_template(action_ref: &str, toolchain_ref: &str, marketplace: bool) -> String {
-    let checkout = if marketplace {
-        "actions/checkout@v4\n        with:\n          submodules: recursive"
-    } else {
-        "actions/checkout@v4"
-    };
+/// How the generated workflow checks out git submodules.
+enum SubmoduleCheckout {
+    /// Single-plugin repos: no submodules.
+    None,
+    /// Marketplace default: plugin sources may be submodules.
+    Recursive,
+    /// Marketplace with `marketplace.submodules`: only these paths.
+    Only(Vec<String>),
+}
+
+impl SubmoduleCheckout {
+    fn for_config(config: &Config) -> Self {
+        match &config.marketplace {
+            None => Self::None,
+            Some(m) => match &m.submodules {
+                None => Self::Recursive,
+                Some(paths) => Self::Only(paths.clone()),
+            },
+        }
+    }
+
+    /// The checkout step (and, for `Only`, the step that inits the listed paths).
+    fn steps(&self) -> String {
+        match self {
+            Self::None => "      - uses: actions/checkout@v4".to_string(),
+            Self::Recursive => {
+                "      - uses: actions/checkout@v4\n        with:\n          submodules: recursive"
+                    .to_string()
+            }
+            Self::Only(paths) => format!(
+                "      - uses: actions/checkout@v4\n      - run: git submodule update --init -- {}",
+                paths.join(" ")
+            ),
+        }
+    }
+}
+
+fn workflow_template(
+    action_ref: &str,
+    toolchain_ref: &str,
+    submodules: &SubmoduleCheckout,
+) -> String {
+    let checkout = submodules.steps();
     format!(
         r#"name: Skillz builds
 on:
@@ -1131,7 +1188,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: {checkout}
+{checkout}
       - uses: dtolnay/rust-toolchain@{toolchain_ref}
         with:
           toolchain: stable
@@ -1153,7 +1210,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: {checkout}
+{checkout}
       - uses: dtolnay/rust-toolchain@{toolchain_ref}
         with:
           toolchain: stable
@@ -1838,7 +1895,7 @@ mod tests {
     fn workflow_template_has_concurrency_and_pinned_refs() {
         let sha_a = "a".repeat(40);
         let sha_t = "b".repeat(40);
-        let w = workflow_template(&sha_a, &sha_t, false);
+        let w = workflow_template(&sha_a, &sha_t, &SubmoduleCheckout::None);
         assert!(w.contains("group: skillz-publish"));
         assert!(w.contains("cancel-in-progress: true"));
         assert!(w.contains(&format!("dylanOshima/skillz@{sha_a}")));
@@ -1903,6 +1960,41 @@ mod tests {
         refresh_in(dir.path(), None, Some(sha), || bail!("down")).unwrap();
         let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
         assert!(wf.contains(sha));
+    }
+    #[test]
+    fn marketplace_submodules_allowlist_checks_out_only_listed_paths() {
+        let dir = tempdir().unwrap();
+        let cfg = DRO_MARKETPLACE_CONFIG.replace(
+            "  catalog: .claude-plugin/marketplace.json\n",
+            "  catalog: .claude-plugin/marketplace.json\n  submodules: [pool-party]\n",
+        );
+        fs::write(dir.path().join("skillz.yaml"), cfg).unwrap();
+        let sha = "d".repeat(40);
+        refresh_in(dir.path(), Some(&sha), None, || bail!("unused")).unwrap();
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
+        assert!(!wf.contains("submodules: recursive"), "{wf}");
+        assert_eq!(
+            wf.matches("      - run: git submodule update --init -- pool-party\n")
+                .count(),
+            2,
+            "{wf}"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&wf).unwrap();
+        assert!(parsed.get("jobs").is_some());
+    }
+    #[test]
+    fn marketplace_submodules_rejects_unsafe_paths() {
+        for bad in ["../x", "/abs", "-x", "a b", "a//b", ""] {
+            let cfg = DRO_MARKETPLACE_CONFIG.replace(
+                "  catalog: .claude-plugin/marketplace.json\n",
+                &format!("  catalog: .claude-plugin/marketplace.json\n  submodules: [\"{bad}\"]\n"),
+            );
+            let config: Config = serde_yaml::from_str(&cfg).unwrap();
+            let err = validate_marketplace(config.marketplace.as_ref().unwrap(), &config.targets)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("marketplace.submodules"), "{bad}: {err}");
+        }
     }
     #[test]
     fn refresh_in_marketplace_mode_writes_install_doc_and_recursive_checkout() {
