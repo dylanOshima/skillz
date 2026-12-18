@@ -55,7 +55,7 @@ struct Paths {
     source: PathBuf,
     skills: Option<PathBuf>,
 }
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Publish {
     #[serde(default = "default_branch")]
@@ -73,6 +73,15 @@ fn default_branch() -> String {
 }
 fn default_unsupported() -> String {
     "error".into()
+}
+// Manual impl: a derived Default would yield an empty branch name when the
+// `publish:` key is omitted, bypassing the serde field default.
+impl Default for Publish {
+    fn default() -> Self {
+        Self {
+            branch: default_branch(),
+        }
+    }
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -135,14 +144,14 @@ struct Report<'a> {
 /// Ambient CI context a build reads: the ref type for the release-tag guard
 /// and the provenance sources recorded in the report. Split out so tests can
 /// drive builds hermetically, without a live GitHub Actions environment.
-struct BuildEnv {
+pub(crate) struct BuildEnv {
     ref_type: Option<String>,
     github_sha: Option<String>,
     action_ref: Option<String>,
 }
 
 impl BuildEnv {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         Self {
             ref_type: env::var("GITHUB_REF_TYPE").ok(),
             github_sha: env::var("GITHUB_SHA").ok(),
@@ -152,7 +161,7 @@ impl BuildEnv {
 
     /// No CI context: local-build semantics (spec §3 fallbacks).
     #[cfg(test)]
-    fn local() -> Self {
+    pub(crate) fn local() -> Self {
         Self {
             ref_type: None,
             github_sha: None,
@@ -194,7 +203,7 @@ fn resolve_action_ref(github_action_ref: Option<&str>) -> String {
 /// Name of the generated checksum manifest (spec §3): `skillz build` writes
 /// it at the output root covering every generated file except itself, and
 /// report v2's `checksums` field points at it.
-const SHA256SUMS_FILE: &str = "SHA256SUMS";
+pub(crate) const SHA256SUMS_FILE: &str = "SHA256SUMS";
 
 fn hex_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -247,7 +256,8 @@ fn write_sha256sums(output: &Path) -> Result<()> {
         manifest.push_str(&format!("{digest}  {path}\n"));
     }
     let manifest_path = output.join(SHA256SUMS_FILE);
-    fs::write(&manifest_path, manifest).with_context(|| format!("write {}", manifest_path.display()))
+    fs::write(&manifest_path, manifest)
+        .with_context(|| format!("write {}", manifest_path.display()))
 }
 
 /// Verify a distribution tree against its `SHA256SUMS` manifest (spec §5
@@ -255,9 +265,6 @@ fn write_sha256sums(output: &Path) -> Result<()> {
 /// the offending path, on a tampered or missing file. Returns `Ok(())`
 /// only when every entry matches the tree. `skillz publish` runs this
 /// against the committed tree before pushing.
-// No non-test caller yet: the publish subcommand (spec §5, task T005) wires
-// this in; tests exercise it today. Remove the allow when that lands.
-#[allow(dead_code)]
 pub fn verify_sha256sums(tree: &Path) -> Result<()> {
     let manifest_path = tree.join(SHA256SUMS_FILE);
     let manifest = fs::read_to_string(&manifest_path)
@@ -268,14 +275,12 @@ pub fn verify_sha256sums(tree: &Path) -> Result<()> {
             .split_once("  ")
             .with_context(|| format!("malformed {} line {}", SHA256SUMS_FILE, index + 1))?;
         if digest.is_empty() || path.is_empty() {
-            bail!(
-                "malformed {} line {}: {}",
-                SHA256SUMS_FILE,
-                index + 1,
-                line
-            );
+            bail!("malformed {} line {}: {}", SHA256SUMS_FILE, index + 1, line);
         }
-        if expected.insert(path.to_string(), digest.to_string()).is_some() {
+        if expected
+            .insert(path.to_string(), digest.to_string())
+            .is_some()
+        {
             bail!("duplicate {} entry: {}", SHA256SUMS_FILE, path);
         }
     }
@@ -365,7 +370,25 @@ pub fn build(args: &BuildArgs) -> Result<()> {
 }
 
 fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
-    let config_path = cwd.join(&args.config);
+    build_tree(cwd, &args.config, &args.output, env).map(|_| ())
+}
+
+/// What `skillz publish` needs from a build: the distribution branch named by
+/// the (single) config parse and the provenance commit for the commit message.
+pub(crate) struct BuiltTree {
+    pub(crate) branch: String,
+    pub(crate) source_commit: String,
+}
+
+/// Parse and validate the config once, then render every target into
+/// `output` (spec §5 steps 1-2). Shared by `build` and `publish`.
+pub(crate) fn build_tree(
+    cwd: &Path,
+    config: &Path,
+    output: &Path,
+    env: &BuildEnv,
+) -> Result<BuiltTree> {
+    let config_path = cwd.join(config);
     let config: Config = serde_yaml::from_str(
         &fs::read_to_string(&config_path)
             .with_context(|| format!("read {}", config_path.display()))?,
@@ -373,7 +396,7 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
     .with_context(|| format!("parse {}", config_path.display()))?;
     validate_config(&config, cwd)?;
     enforce_release_tag_policy(&config.policy.unsupported, env.ref_type.as_deref())?;
-    let output = absolute(&cwd, &args.output);
+    let output = absolute(&cwd, output);
     if output == cwd || output == cwd.join(&config.paths.source) {
         bail!("output directory must not overlap the project or source directory")
     }
@@ -422,11 +445,12 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
     if config.policy.unsupported == "warn" && degraded {
         append_readme_compatibility(&output)?;
     }
+    let source_commit = resolve_source_commit(env.github_sha.as_deref(), cwd);
     let report = Report {
         version: 2,
         source: config.source.as_str(),
         targets: config.targets.iter().map(|x| x.as_str()).collect(),
-        source_commit: resolve_source_commit(env.github_sha.as_deref(), cwd),
+        source_commit: source_commit.clone(),
         action_ref: resolve_action_ref(env.action_ref.as_deref()),
         per_target,
         checksums: "SHA256SUMS",
@@ -442,7 +466,10 @@ fn build_in(cwd: &Path, args: &BuildArgs, env: &BuildEnv) -> Result<()> {
         output.display(),
         if degraded { "degraded" } else { "portable" }
     );
-    Ok(())
+    Ok(BuiltTree {
+        branch: config.publish.branch.clone(),
+        source_commit,
+    })
 }
 
 fn render_skill_plugin(
@@ -564,14 +591,26 @@ fn write_marketplaces(config: &Config, per_target: &[TargetReport], output: &Pat
     let claude_description = per_target
         .iter()
         .find(|record| record.harness == "claude")
-        .and_then(|record| suffixed_description(&config.plugin.description, record, &config.policy.unsupported))
+        .and_then(|record| {
+            suffixed_description(
+                &config.plugin.description,
+                record,
+                &config.policy.unsupported,
+            )
+        })
         .unwrap_or_else(|| config.plugin.description.clone());
     let claude = serde_json::json!({"name": marketplace, "owner": {"name": "Skillz"}, "plugins": [{"name": config.plugin.name, "description": claude_description, "source": "./claude"}]});
     let mut codex_plugin = serde_json::json!({"name": config.plugin.name, "source": {"source": "local", "path": "./codex"}});
     if let Some(description) = per_target
         .iter()
         .find(|record| record.harness == "codex")
-        .and_then(|record| suffixed_description(&config.plugin.description, record, &config.policy.unsupported))
+        .and_then(|record| {
+            suffixed_description(
+                &config.plugin.description,
+                record,
+                &config.policy.unsupported,
+            )
+        })
     {
         codex_plugin["description"] = serde_json::Value::String(description);
     }
@@ -598,8 +637,7 @@ fn append_readme_compatibility(output: &Path) -> Result<()> {
     if !readme.is_file() {
         return Ok(());
     }
-    let old = fs::read_to_string(&readme)
-        .with_context(|| format!("read {}", readme.display()))?;
+    let old = fs::read_to_string(&readme).with_context(|| format!("read {}", readme.display()))?;
     let section = "## Compatibility\n\nThis generated build records each target's compatibility (portable or degraded), the features it omits, and the diagnostics explaining them in [skillz-report.json](skillz-report.json) at the root of this branch.";
     let separator = if old.is_empty() || old.ends_with("\n\n") {
         ""
@@ -758,9 +796,7 @@ fn install_doc(config: &Config, repository: Option<String>) -> String {
     // report that carries the current build's per-target state.
     let compatibility = format!(
         "\n## Compatibility\n\nEach generated target is either `portable` (the source's features carry over unchanged) or `degraded` (some features are omitted from that target and require a per-target override). The current build's per-target compatibility, omitted features, and diagnostics are recorded in [`skillz-report.json`](https://github.com/{}/blob/{}/skillz-report.json) at the root of the `{}` branch.\n",
-        repository,
-        config.publish.branch,
-        config.publish.branch
+        repository, config.publish.branch, config.publish.branch
     );
     format!("{install}{compatibility}")
 }
@@ -1214,6 +1250,13 @@ mod tests {
     }
 
     #[test]
+    fn omitted_publish_defaults_to_skillz_build_branch() {
+        let yaml = "version: 1\nsource: opencode\ntargets: [opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n";
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.publish.branch, "skillz-build");
+    }
+
+    #[test]
     fn invalid_unsupported_policy_fails_validation_naming_the_value() {
         let tmp = tempdir().unwrap();
         let yaml = "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: eror\n";
@@ -1229,7 +1272,9 @@ mod tests {
     fn error_and_warn_unsupported_policies_pass_validation() {
         let tmp = tempdir().unwrap();
         for value in ["error", "warn"] {
-            let yaml = format!("version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: {value}\n");
+            let yaml = format!(
+                "version: 1\nsource: opencode\ntargets: [claude, codex, opencode]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: dist/skills\npolicy:\n  unsupported: {value}\n"
+            );
             let config: Config = serde_yaml::from_str(&yaml).unwrap();
             validate_config(&config, tmp.path())
                 .unwrap_or_else(|err| panic!("{value} must stay accepted: {err}"));
@@ -1342,9 +1387,9 @@ mod tests {
             .lines()
             .enumerate()
             .map(|(i, line)| {
-                let (digest, path) = line.split_once("  ").unwrap_or_else(|| {
-                    panic!("malformed SHA256SUMS line {}: {line}", i + 1)
-                });
+                let (digest, path) = line
+                    .split_once("  ")
+                    .unwrap_or_else(|| panic!("malformed SHA256SUMS line {}: {line}", i + 1));
                 (digest.to_string(), path.to_string())
             })
             .collect()
@@ -1363,7 +1408,9 @@ mod tests {
         for (digest, path) in &entries {
             assert_eq!(digest.len(), 64, "digest for {path} must be sha256 hex");
             assert!(
-                digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                digest
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
                 "digest for {path} must be lowercase hex: {digest}"
             );
             assert_ne!(path, "SHA256SUMS", "manifest must not list itself");
@@ -1371,7 +1418,10 @@ mod tests {
         }
         let mut sorted = manifest_paths.clone();
         sorted.sort();
-        assert_eq!(manifest_paths, sorted, "manifest entries must be path-sorted");
+        assert_eq!(
+            manifest_paths, sorted,
+            "manifest entries must be path-sorted"
+        );
         let mut tree_files = Vec::new();
         collect_tree_files(&root.join("out"), "", &mut tree_files);
         tree_files.sort();
@@ -1386,7 +1436,11 @@ mod tests {
                 .map(|(digest, _)| digest.clone())
                 .unwrap_or_else(|| panic!("manifest must list {spot_check}"));
             let bytes = fs::read(root.join("out").join(spot_check)).unwrap();
-            assert_eq!(digest, hex_sha256(&bytes), "digest mismatch for {spot_check}");
+            assert_eq!(
+                digest,
+                hex_sha256(&bytes),
+                "digest mismatch for {spot_check}"
+            );
         }
     }
 
@@ -1412,7 +1466,9 @@ mod tests {
             "---\nname: example\ndescription: tampered\n---\n",
         )
         .unwrap();
-        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        let err = verify_sha256sums(&root.join("out"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("checksum mismatch"), "{err}");
         assert!(
             err.contains("claude/skills/example/SKILL.md"),
@@ -1428,7 +1484,9 @@ mod tests {
         write_config(root, OPENCODE_WARN_CONFIG);
         build_local(root).unwrap();
         fs::remove_file(root.join("out/package.json")).unwrap();
-        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        let err = verify_sha256sums(&root.join("out"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("missing"), "{err}");
         assert!(
             err.contains("package.json"),
@@ -1444,7 +1502,9 @@ mod tests {
         write_config(root, OPENCODE_WARN_CONFIG);
         build_local(root).unwrap();
         fs::remove_file(root.join("out/SHA256SUMS")).unwrap();
-        let err = verify_sha256sums(&root.join("out")).unwrap_err().to_string();
+        let err = verify_sha256sums(&root.join("out"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("SHA256SUMS"), "{err}");
     }
 }
