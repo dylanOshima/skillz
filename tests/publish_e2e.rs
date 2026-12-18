@@ -113,14 +113,18 @@ fn init_then_publish_opencode_source_under_warn() {
     assert_eq!(report["checksums"], "SHA256SUMS");
     let per_target = report["per_target"].as_array().unwrap();
     assert_eq!(per_target.len(), 3);
-    let claude = per_target.iter().find(|t| t["harness"] == "claude").unwrap();
+    let claude = per_target
+        .iter()
+        .find(|t| t["harness"] == "claude")
+        .unwrap();
     assert_eq!(claude["compatibility"], "degraded");
     assert_eq!(
         claude["degraded_features"],
         serde_json::json!(["runtime", "agents", "commands"])
     );
 
-    let suffix = "Example (skills-only build: runtime, agents, commands omitted — see skillz-report.json)";
+    let suffix =
+        "Example (skills-only build: runtime, agents, commands omitted — see skillz-report.json)";
     for manifest in [
         "claude/.claude-plugin/plugin.json",
         "codex/.codex-plugin/plugin.json",
