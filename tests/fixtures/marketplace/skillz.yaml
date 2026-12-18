@@ -1,0 +1,12 @@
+version: 1
+source: claude
+targets: [claude, codex]
+marketplace:
+  name: fixture-market
+  catalog: .claude-plugin/marketplace.json
+  plugins:
+    beta: { exclude_targets: [codex], reason: "uses the Claude CLI" }
+publish:
+  branch: skillz-build
+policy:
+  unsupported: error

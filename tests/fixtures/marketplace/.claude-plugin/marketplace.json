@@ -1,0 +1,4 @@
+{"name":"fixture-market","owner":{"name":"me"},"plugins":[
+{"name":"alpha","source":"./plugins/alpha","author":{"name":"me"}},
+{"name":"beta","source":"./plugins/beta","author":{"name":"me"}},
+{"name":"gamma","source":"./plugins/gamma","author":{"name":"me"}}]}
