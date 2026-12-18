@@ -16,11 +16,23 @@ struct CodexAgent<'a> {
     developer_instructions: &'a str,
 }
 
-/// One converted agent: output file name (`<plugin>-<agent>.toml`) and contents.
+/// One converted agent: output file name (`<codex name>.toml`), its source
+/// agent name (the `<agent>` in `subagent_type: "<plugin>:<agent>"`), and contents.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentOutput {
     pub file_name: String,
+    pub source_name: String,
     pub toml: String,
+}
+
+/// Codex agent name for a Claude agent: `<agent>` when it already starts with
+/// `<plugin>-`, otherwise `<plugin>-<agent>`.
+pub fn codex_agent_name(plugin: &str, agent: &str) -> String {
+    if agent.starts_with(&format!("{plugin}-")) {
+        agent.to_string()
+    } else {
+        format!("{plugin}-{agent}")
+    }
 }
 
 /// Convert every `*.md` in `agents_dir`. Returns outputs sorted by file name.
@@ -77,7 +89,7 @@ pub fn convert_agent(
     let get = |k: &str| map.get(k).map(String::as_str);
     let agent = get("name").unwrap_or(stem);
     let description = clean_description(get("description").unwrap_or_default());
-    let name = format!("{plugin}-{agent}");
+    let name = codex_agent_name(plugin, agent);
 
     let dropped: Vec<&str> = ["model", "tools", "color"]
         .into_iter()
@@ -99,7 +111,10 @@ pub fn convert_agent(
         description: &description,
         developer_instructions: body,
     })?;
-    Ok((AgentOutput { file_name: format!("{name}.toml"), toml }, diags))
+    Ok((
+        AgentOutput { file_name: format!("{name}.toml"), source_name: agent.to_string(), toml },
+        diags,
+    ))
 }
 
 /// Parse frontmatter into key -> string. Real-world agent files often hold
@@ -178,7 +193,8 @@ fn clean_description(desc: &str) -> String {
 }
 
 /// Rewrite `subagent_type: "<plugin>:<agent>"` (double-, single-quoted or
-/// unquoted) to `agent_type: "<plugin>-<agent>"` for known agents.
+/// unquoted) to `agent_type: "<codex agent name>"` for known agents.
+/// `agent_names` are source agent names.
 pub fn rewrite_subagent_refs(markdown: &str, plugin: &str, agent_names: &[&str]) -> String {
     const KEY: &str = "subagent_type";
     let mut out = String::with_capacity(markdown.len());
@@ -188,7 +204,7 @@ pub fn rewrite_subagent_refs(markdown: &str, plugin: &str, agent_names: &[&str])
         let after = &rest[i + KEY.len()..];
         match match_value(after, plugin, agent_names) {
             Some((agent, consumed)) => {
-                out.push_str(&format!("agent_type: \"{plugin}-{agent}\""));
+                out.push_str(&format!("agent_type: \"{}\"", codex_agent_name(plugin, agent)));
                 rest = &after[consumed..];
             }
             None => {
@@ -276,6 +292,31 @@ mod tests {
         assert!(!di.contains("CLAUDE_PLUGIN_ROOT") && !di.contains("subagent_type"));
         assert!(di.contains("contains the agents/ folder"));
         assert_eq!(v["name"].as_str().unwrap(), "p-a");
+    }
+
+    #[test]
+    fn does_not_double_prefix_agent_names() {
+        let src = "---\nname: brandy-architect\ndescription: d\n---\nbody\n";
+        let (out, _) = convert_agent("brandy", Path::new("a.md"), "brandy-architect", src).unwrap();
+        assert_eq!(out.file_name, "brandy-architect.toml");
+        let v: toml::Table = toml::from_str(&out.toml).unwrap();
+        assert_eq!(v["name"].as_str().unwrap(), "brandy-architect");
+    }
+
+    #[test]
+    fn prefixes_agent_names_without_plugin_prefix() {
+        let src = "---\nname: worker\ndescription: d\n---\nbody\n";
+        let (out, _) = convert_agent("p", Path::new("a.md"), "worker", src).unwrap();
+        assert_eq!(out.file_name, "p-worker.toml");
+        let v: toml::Table = toml::from_str(&out.toml).unwrap();
+        assert_eq!(v["name"].as_str().unwrap(), "p-worker");
+    }
+
+    #[test]
+    fn rewrites_refs_to_undoubled_agent_names() {
+        let md = "subagent_type: \"brandy:brandy-architect\"";
+        let out = rewrite_subagent_refs(md, "brandy", &["brandy-architect"]);
+        assert_eq!(out, "agent_type: \"brandy-architect\"");
     }
 
     #[test]

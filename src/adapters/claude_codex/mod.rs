@@ -60,11 +60,7 @@ pub fn render(plugin_dir: &Path, out: &Path, plugin_name: &str) -> Result<Vec<Di
     } else {
         Vec::new()
     };
-    let prefix = format!("{plugin_name}-");
-    let agent_names: Vec<String> = agent_outputs
-        .iter()
-        .filter_map(|a| Some(a.file_name.strip_prefix(&prefix)?.strip_suffix(".toml")?.to_string()))
-        .collect();
+    let agent_names: Vec<String> = agent_outputs.iter().map(|a| a.source_name.clone()).collect();
     let agent_names: Vec<&str> = agent_names.iter().map(String::as_str).collect();
     agents::apply_text_transforms(&mut agent_outputs, plugin_name, &agent_names)?;
 
