@@ -24,6 +24,15 @@ pub enum Commands {
     Build(BuildArgs),
     /// Build, then commit the generated tree to the distribution branch and push.
     Publish(PublishArgs),
+    /// Re-pin the workflow to the latest skillz release commit and regenerate INSTALL.md.
+    Refresh(RefreshArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RefreshArgs {
+    /// Full 40-character commit SHA to pin, skipping the GitHub API lookup.
+    #[arg(long)]
+    pub action_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -71,5 +80,6 @@ pub fn run() -> Result<()> {
         Commands::Init(args) => project::init(&args),
         Commands::Build(args) => project::build(&args),
         Commands::Publish(args) => publish::publish(&args),
+        Commands::Refresh(args) => project::refresh(&args),
     }
 }
