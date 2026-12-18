@@ -805,7 +805,7 @@ fn install_doc(config: &Config, repository: Option<String>) -> String {
 }
 const DEFAULT_ACTION_REF: &str = "v1";
 /// Full commit SHA of dtolnay/rust-toolchain (v1 tag); never a moving ref.
-const DEFAULT_TOOLCHAIN_REF: &str = "1482605bfc5719782e1267fd0c0cc350fe7646b8";
+const DEFAULT_TOOLCHAIN_REF: &str = "d915a31d3cb64096b97269d1c7dd6373c82e7d31";
 
 fn workflow_template(action_ref: &str, toolchain_ref: &str) -> String {
     format!(
