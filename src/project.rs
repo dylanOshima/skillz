@@ -575,6 +575,9 @@ pub(crate) fn build_tree(
             Harness::Claude => {
                 render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Claude)?
             }
+            Harness::Codex if config.source == Harness::Claude => {
+                render_claude_codex(&config, &source, skills.as_deref(), &target_dir)?
+            }
             Harness::Codex => {
                 render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Codex)?
             }
@@ -662,6 +665,75 @@ fn render_skill_plugin(
         target.join(manifest_dir).join("plugin.json"),
         serde_json::to_string_pretty(&manifest)?,
     )?;
+    Ok(record)
+}
+
+/// Claude source → Codex target (spec §1): full-plugin conversion via
+/// `claude_codex::render`. Error diagnostics remaining after overrides make the
+/// target degraded, so the default `error` policy fails the build.
+fn render_claude_codex(
+    config: &Config,
+    source: &Path,
+    skills: Option<&Path>,
+    target: &Path,
+) -> Result<TargetReport> {
+    use crate::adapters::claude_codex::{self, Severity};
+    if let Some(skills) = skills
+        && skills != source.join("skills")
+    {
+        copy_dir(skills, &target.join("skills"), &BTreeSet::new())?;
+    }
+    let diags = claude_codex::render(source, target, &config.plugin().name)?;
+    let mut degraded_features = Vec::new();
+    for d in diags.iter().filter(|d| d.severity == Severity::Error) {
+        let feature = if d.file == Path::new("hooks/hooks.json") {
+            "hooks"
+        } else {
+            "claude-only tools"
+        };
+        if !degraded_features.contains(&feature) {
+            degraded_features.push(feature);
+        }
+    }
+    let record = TargetReport {
+        harness: Harness::Codex.as_str(),
+        compatibility: if degraded_features.is_empty() {
+            "portable"
+        } else {
+            "degraded"
+        },
+        degraded_features,
+        diagnostics: diags
+            .iter()
+            .map(|d| {
+                let level = match d.severity {
+                    Severity::Error => "error",
+                    Severity::Info => "info",
+                };
+                format!(
+                    "{level}: {}: {}: {} (remedy: {})",
+                    d.plugin,
+                    d.file.display(),
+                    d.message,
+                    d.remedy
+                )
+            })
+            .collect(),
+    };
+    // A native .codex-plugin/plugin.json is used verbatim (spec §2).
+    if !source.join(".codex-plugin/plugin.json").is_file() {
+        let path = target.join(".codex-plugin/plugin.json");
+        let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        let description = suffixed_description(
+            &config.plugin().description,
+            &record,
+            &config.policy.unsupported,
+        )
+        .unwrap_or_else(|| config.plugin().description.clone());
+        manifest["name"] = serde_json::Value::String(config.plugin().name.clone());
+        manifest["description"] = serde_json::Value::String(description);
+        fs::write(&path, serde_json::to_string_pretty(&manifest)?)?;
+    }
     Ok(record)
 }
 
@@ -1872,5 +1944,128 @@ mod tests {
             err.contains("marketplace.plugins.afk.exclude_targets") && err.contains("codex"),
             "{err}"
         );
+    }
+
+    const CLAUDE_CODEX_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex]\nplugin:\n  name: example\n  description: Example\npaths:\n  source: .\n  skills: skills\n";
+
+    fn write_file(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn scaffold_full_claude_plugin(root: &Path) {
+        write_file(
+            root,
+            "skills/runner/SKILL.md",
+            "---\nname: runner\ndescription: Runs\n---\nRun `${CLAUDE_PLUGIN_ROOT}/scripts/run.sh`.\nUse subagent_type: \"example:helper\".\n",
+        );
+        write_file(root, "scripts/run.sh", "#!/bin/sh\necho hi\n");
+        write_file(
+            root,
+            "agents/helper.md",
+            "---\nname: helper\ndescription: Helps out\nmodel: sonnet\n---\nYou help.\n",
+        );
+        write_file(
+            root,
+            "commands/go.md",
+            "---\ndescription: Go somewhere\n---\nGo to $ARGUMENTS.\n",
+        );
+        write_file(
+            root,
+            "hooks/hooks.json",
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh"}]}]}}"#,
+        );
+    }
+
+    #[test]
+    fn claude_source_codex_target_converts_full_plugin() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_full_claude_plugin(root);
+        write_config(root, CLAUDE_CODEX_CONFIG);
+        build_local(root).unwrap();
+        let codex = root.join("out/codex");
+        assert!(codex.join("scripts/run.sh").is_file());
+        let skill = fs::read_to_string(codex.join("skills/runner/SKILL.md")).unwrap();
+        assert!(skill.contains("<plugin-root>/scripts/run.sh"), "{skill}");
+        assert!(!skill.contains("${CLAUDE_PLUGIN_ROOT}"));
+        assert!(skill.contains("agent_type: \"example-helper\""), "{skill}");
+        let agent: toml::Value =
+            toml::from_str(&fs::read_to_string(codex.join("agents/example-helper.toml")).unwrap())
+                .unwrap();
+        assert_eq!(agent["name"].as_str(), Some("example-helper"));
+        let command = fs::read_to_string(codex.join("skills/go/SKILL.md")).unwrap();
+        assert!(command.contains("description: Go somewhere") && !command.contains("$ARGUMENTS"));
+        let manifest = read_json(&codex.join(".codex-plugin/plugin.json"));
+        assert_eq!(manifest["name"], "example");
+        assert_eq!(manifest["description"], "Example");
+        assert_eq!(manifest["skills"], "./skills");
+        assert_eq!(
+            manifest["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh"
+        );
+        assert!(!codex.join("commands").exists() && !codex.join("hooks").exists());
+        let report = read_report(root);
+        let codex_report = &report["per_target"][1];
+        assert_eq!(codex_report["harness"], "codex");
+        assert_eq!(codex_report["compatibility"], "portable");
+    }
+
+    #[test]
+    fn claude_only_tool_fails_error_policy_until_overridden() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            root,
+            "skills/ask/SKILL.md",
+            "---\nname: ask\ndescription: Asks\n---\nUse AskUserQuestion to confirm.\n",
+        );
+        write_config(root, CLAUDE_CODEX_CONFIG);
+        let err = build_local(root).unwrap_err().to_string();
+        assert!(
+            err.contains("codex")
+                && err.contains("AskUserQuestion")
+                && err.contains("skills/ask/SKILL.md"),
+            "{err}"
+        );
+        assert!(err.contains("overrides/codex/skills/ask/SKILL.md"), "{err}");
+
+        write_file(
+            root,
+            "overrides/codex/skills/ask/SKILL.md",
+            "---\nname: ask\ndescription: Asks\n---\nAsk the user in chat to confirm.\n",
+        );
+        build_local(root).unwrap();
+        let skill = fs::read_to_string(root.join("out/codex/skills/ask/SKILL.md")).unwrap();
+        assert!(skill.contains("Ask the user in chat"));
+        let report = read_report(root);
+        assert_eq!(report["per_target"][1]["compatibility"], "portable");
+    }
+
+    #[test]
+    fn unsupported_hook_degrades_codex_under_warn() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        scaffold_claude_source(root);
+        write_file(
+            root,
+            "hooks/hooks.json",
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"prompt","prompt":"x"}]}]}}"#,
+        );
+        write_config(root, CLAUDE_WARN_CONFIG);
+        build_local(root).unwrap();
+        let report = read_report(root);
+        let codex = &report["per_target"][1];
+        assert_eq!(codex["compatibility"], "degraded");
+        assert_eq!(codex["degraded_features"][0], "hooks");
+        assert!(
+            codex["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("hooks/hooks.json")
+        );
+        let manifest = read_json(&root.join("out/codex/.codex-plugin/plugin.json"));
+        assert!(manifest.get("hooks").is_none());
     }
 }
