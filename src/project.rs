@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::{BuildArgs, InitArgs};
+use crate::cli::{BuildArgs, InitArgs, RefreshArgs};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -364,6 +364,112 @@ pub fn init(args: &InitArgs) -> Result<()> {
     println!("  source: {}", args.source.as_str());
     println!("  config: {}", config_path.display());
     println!("  workflow: {}", workflow_path.display());
+    Ok(())
+}
+
+const SKILLZ_REPO: &str = "dylanOshima/skillz";
+
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn curl_json(url: &str) -> Result<serde_json::Value> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-H",
+            "Accept: application/vnd.github+json",
+            url,
+        ])
+        .output()
+        .context("run curl")?;
+    if !out.status.success() {
+        bail!(
+            "GET {url} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&out.stdout).with_context(|| format!("parse response from {url}"))
+}
+
+/// Resolve the latest skillz release to a full commit SHA (read-only GET calls).
+fn resolve_latest_release_sha() -> Result<String> {
+    let release = curl_json(&format!(
+        "https://api.github.com/repos/{SKILLZ_REPO}/releases/latest"
+    ))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .context("latest release has no tag_name")?;
+    let commit = curl_json(&format!(
+        "https://api.github.com/repos/{SKILLZ_REPO}/commits/{tag}"
+    ))?;
+    let sha = commit["sha"].as_str().context("commit has no sha")?;
+    Ok(sha.to_string())
+}
+
+pub fn refresh(args: &RefreshArgs) -> Result<()> {
+    let cwd = env::current_dir().context("failed to determine project directory")?;
+    refresh_in(
+        &cwd,
+        args.action_ref.as_deref(),
+        env::var("GITHUB_ACTION_REF").ok().as_deref(),
+        resolve_latest_release_sha,
+    )
+}
+
+/// Pick the ref to pin: `--action-ref`, else the GitHub API, else
+/// `GITHUB_ACTION_REF`; fail with manual instructions if none yields a SHA.
+fn refresh_in(
+    cwd: &Path,
+    override_ref: Option<&str>,
+    env_ref: Option<&str>,
+    resolve: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    let action_ref = if let Some(r) = override_ref {
+        if !is_full_sha(r) {
+            bail!("--action-ref must be a full 40-character commit SHA, got `{r}`")
+        }
+        r.to_string()
+    } else {
+        match resolve() {
+            Ok(sha) if is_full_sha(&sha) => sha,
+            other => match env_ref.filter(|r| is_full_sha(r)) {
+                Some(r) => r.to_string(),
+                None => {
+                    let cause = match other {
+                        Ok(sha) => format!("unexpected ref `{sha}`"),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    bail!(
+                        "could not resolve the latest skillz release ({cause}).\n\
+                         Manual instructions: find the commit SHA of the latest release at \
+                         https://github.com/{SKILLZ_REPO}/releases, then run \
+                         `skillz refresh --action-ref <40-char-sha>`, or edit \
+                         .github/workflows/skillz.yml to use `{SKILLZ_REPO}@<sha>`."
+                    )
+                }
+            },
+        }
+    };
+    let config_path = cwd.join("skillz.yaml");
+    let config: Config = serde_yaml::from_str(
+        &fs::read_to_string(&config_path)
+            .with_context(|| format!("read {}", config_path.display()))?,
+    )
+    .with_context(|| format!("parse {}", config_path.display()))?;
+    let workflow_path = cwd.join(".github/workflows/skillz.yml");
+    fs::create_dir_all(workflow_path.parent().expect("workflow parent"))?;
+    fs::write(
+        &workflow_path,
+        workflow_template(&action_ref, DEFAULT_TOOLCHAIN_REF),
+    )?;
+    fs::write(
+        cwd.join("INSTALL.md"),
+        install_doc(&config, repository_slug(cwd)),
+    )?;
+    println!("Pinned {SKILLZ_REPO} to {action_ref}");
     Ok(())
 }
 
@@ -1545,5 +1651,54 @@ mod tests {
         assert!(!a.contains("--force"));
         assert!(!a.contains("rust-toolchain@stable"));
         serde_yaml::from_str::<serde_yaml::Value>(&a).unwrap();
+    }
+
+    #[test]
+    fn refresh_pins_injected_sha_and_leaves_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = "version: 1\nsource: claude\ntargets: [claude]\nplugin:\n  name: demo\n  description: d\npaths:\n  source: .\npublish:\n  branch: dist\npolicy:\n  unsupported: warn\n";
+        fs::write(dir.path().join("skillz.yaml"), cfg).unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        refresh_in(dir.path(), None, None, || Ok(sha.to_string())).unwrap();
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
+        assert!(wf.contains(&format!("dylanOshima/skillz@{sha}")));
+        assert!(!wf.contains("skillz@v1"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("skillz.yaml")).unwrap(),
+            cfg
+        );
+        assert!(dir.path().join("INSTALL.md").exists());
+    }
+
+    #[test]
+    fn refresh_override_skips_resolver() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = "version: 1\nsource: claude\ntargets: [claude]\nplugin:\n  name: demo\n  description: d\npaths:\n  source: .\npublish:\n  branch: dist\npolicy:\n  unsupported: warn\n";
+        fs::write(dir.path().join("skillz.yaml"), cfg).unwrap();
+        let sha = "fedcba9876543210fedcba9876543210fedcba98";
+        refresh_in(dir.path(), Some(sha), None, || bail!("no network")).unwrap();
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
+        assert!(wf.contains(sha));
+    }
+
+    #[test]
+    fn refresh_network_failure_without_override_gives_manual_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = refresh_in(dir.path(), None, None, || bail!("network down")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Manual instructions"), "{msg}");
+        assert!(msg.contains("--action-ref"), "{msg}");
+        assert!(!dir.path().join(".github").exists());
+    }
+
+    #[test]
+    fn refresh_falls_back_to_env_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = "version: 1\nsource: claude\ntargets: [claude]\nplugin:\n  name: demo\n  description: d\npaths:\n  source: .\npublish:\n  branch: dist\npolicy:\n  unsupported: warn\n";
+        fs::write(dir.path().join("skillz.yaml"), cfg).unwrap();
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        refresh_in(dir.path(), None, Some(sha), || bail!("down")).unwrap();
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
+        assert!(wf.contains(sha));
     }
 }
