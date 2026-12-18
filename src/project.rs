@@ -9,6 +9,8 @@ use std::process::Command;
 
 use crate::cli::{BuildArgs, InitArgs, RefreshArgs};
 
+mod marketplace;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
@@ -176,6 +178,8 @@ struct Report<'a> {
     source_commit: String,
     action_ref: String,
     per_target: Vec<TargetReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    per_plugin: Option<Vec<marketplace::PluginReport>>,
     checksums: &'static str,
 }
 
@@ -392,7 +396,7 @@ pub fn init(args: &InitArgs) -> Result<()> {
     fs::create_dir_all(workflow_path.parent().expect("workflow parent"))?;
     fs::write(
         &workflow_path,
-        workflow_template(DEFAULT_ACTION_REF, DEFAULT_TOOLCHAIN_REF),
+        workflow_template(DEFAULT_ACTION_REF, DEFAULT_TOOLCHAIN_REF, false),
     )?;
     append_gitignore(&cwd.join(".gitignore"))?;
     fs::write(
@@ -502,7 +506,11 @@ fn refresh_in(
     fs::create_dir_all(workflow_path.parent().expect("workflow parent"))?;
     fs::write(
         &workflow_path,
-        workflow_template(&action_ref, DEFAULT_TOOLCHAIN_REF),
+        workflow_template(
+            &action_ref,
+            DEFAULT_TOOLCHAIN_REF,
+            config.marketplace.is_some(),
+        ),
     )?;
     fs::write(
         cwd.join("INSTALL.md"),
@@ -543,18 +551,65 @@ pub(crate) fn build_tree(
     )
     .with_context(|| format!("parse {}", config_path.display()))?;
     validate_config(&config, cwd)?;
-    if config.marketplace.is_some() {
-        bail!("marketplace mode builds are not implemented yet");
-    }
     enforce_release_tag_policy(&config.policy.unsupported, env.ref_type.as_deref())?;
     let output = absolute(&cwd, output);
-    if output == cwd || output == cwd.join(&config.paths().source) {
+    if output == cwd
+        || config
+            .paths
+            .as_ref()
+            .is_some_and(|p| output == cwd.join(&p.source))
+    {
         bail!("output directory must not overlap the project or source directory")
     }
     if output.exists() {
         fs::remove_dir_all(&output).with_context(|| format!("clear {}", output.display()))?;
     }
     fs::create_dir_all(&output)?;
+    let (per_target, per_plugin, failure) = match &config.marketplace {
+        Some(m) => {
+            let built = marketplace::build(cwd, &config, m, &output)?;
+            (built.per_target, Some(built.per_plugin), built.failure)
+        }
+        None => (build_single_plugin(cwd, &config, &output)?, None, None),
+    };
+    let degraded = per_target.iter().any(|t| t.compatibility == "degraded");
+    let source_commit = resolve_source_commit(env.github_sha.as_deref(), cwd);
+    let report = Report {
+        version: 2,
+        source: config.source.as_str(),
+        targets: config.targets.iter().map(|x| x.as_str()).collect(),
+        source_commit: source_commit.clone(),
+        action_ref: resolve_action_ref(env.action_ref.as_deref()),
+        per_target,
+        per_plugin,
+        checksums: "SHA256SUMS",
+    };
+    fs::write(
+        output.join("skillz-report.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    // Marketplace failures surface after every plugin was attempted and the
+    // report recorded them; the tree carries no SHA256SUMS so it never publishes.
+    if let Some(failure) = failure {
+        bail!("{failure}");
+    }
+    write_sha256sums(&output)?;
+    println!(
+        "Built {} targets in {} ({})",
+        config.targets.len(),
+        output.display(),
+        if degraded { "degraded" } else { "portable" }
+    );
+    Ok(BuiltTree {
+        branch: config.publish.branch.clone(),
+        source_commit,
+    })
+}
+
+/// Single-plugin mode: render every target from `paths`, write the
+/// one-plugin catalogs, and enforce the unsupported policy.
+fn build_single_plugin(cwd: &Path, config: &Config, output: &Path) -> Result<Vec<TargetReport>> {
+    let output = output.to_path_buf();
     let source = cwd.join(&config.paths().source);
     let skills = config.paths().skills.as_ref().map(|p| cwd.join(p));
     let mut per_target = Vec::new();
@@ -573,19 +628,24 @@ pub(crate) fn build_tree(
                 portable_target(Harness::Opencode)
             }
             Harness::Claude => {
-                render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Claude)?
+                render_skill_plugin(config, skills.as_deref(), &target_dir, Harness::Claude)?
             }
-            Harness::Codex if config.source == Harness::Claude => {
-                render_claude_codex(&config, &source, skills.as_deref(), &target_dir)?
-            }
+            Harness::Codex if config.source == Harness::Claude => render_claude_codex(
+                &config.plugin().name,
+                &config.plugin().description,
+                &config.policy.unsupported,
+                &source,
+                skills.as_deref(),
+                &target_dir,
+            )?,
             Harness::Codex => {
-                render_skill_plugin(&config, skills.as_deref(), &target_dir, Harness::Codex)?
+                render_skill_plugin(config, skills.as_deref(), &target_dir, Harness::Codex)?
             }
-            Harness::Opencode => render_opencode_shell(&config, skills.as_deref(), &target_dir)?,
+            Harness::Opencode => render_opencode_shell(config, skills.as_deref(), &target_dir)?,
         };
         per_target.push(record);
     }
-    write_marketplaces(&config, &per_target, &output)?;
+    write_marketplaces(config, &per_target, &output)?;
     let degraded = per_target.iter().any(|t| t.compatibility == "degraded");
     if config.policy.unsupported == "error" && degraded {
         let detail = per_target
@@ -599,31 +659,7 @@ pub(crate) fn build_tree(
     if config.policy.unsupported == "warn" && degraded {
         append_readme_compatibility(&output)?;
     }
-    let source_commit = resolve_source_commit(env.github_sha.as_deref(), cwd);
-    let report = Report {
-        version: 2,
-        source: config.source.as_str(),
-        targets: config.targets.iter().map(|x| x.as_str()).collect(),
-        source_commit: source_commit.clone(),
-        action_ref: resolve_action_ref(env.action_ref.as_deref()),
-        per_target,
-        checksums: "SHA256SUMS",
-    };
-    fs::write(
-        output.join("skillz-report.json"),
-        serde_json::to_string_pretty(&report)?,
-    )?;
-    write_sha256sums(&output)?;
-    println!(
-        "Built {} targets in {} ({})",
-        config.targets.len(),
-        output.display(),
-        if degraded { "degraded" } else { "portable" }
-    );
-    Ok(BuiltTree {
-        branch: config.publish.branch.clone(),
-        source_commit,
-    })
+    Ok(per_target)
 }
 
 fn render_skill_plugin(
@@ -672,7 +708,9 @@ fn render_skill_plugin(
 /// `claude_codex::render`. Error diagnostics remaining after overrides make the
 /// target degraded, so the default `error` policy fails the build.
 fn render_claude_codex(
-    config: &Config,
+    name: &str,
+    description: &str,
+    policy: &str,
     source: &Path,
     skills: Option<&Path>,
     target: &Path,
@@ -683,7 +721,7 @@ fn render_claude_codex(
     {
         copy_dir(skills, &target.join("skills"), &BTreeSet::new())?;
     }
-    let diags = claude_codex::render(source, target, &config.plugin().name)?;
+    let diags = claude_codex::render(source, target, name)?;
     let mut degraded_features = Vec::new();
     for d in diags.iter().filter(|d| d.severity == Severity::Error) {
         let feature = if d.file == Path::new("hooks/hooks.json") {
@@ -724,13 +762,9 @@ fn render_claude_codex(
     if !source.join(".codex-plugin/plugin.json").is_file() {
         let path = target.join(".codex-plugin/plugin.json");
         let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-        let description = suffixed_description(
-            &config.plugin().description,
-            &record,
-            &config.policy.unsupported,
-        )
-        .unwrap_or_else(|| config.plugin().description.clone());
-        manifest["name"] = serde_json::Value::String(config.plugin().name.clone());
+        let description = suffixed_description(description, &record, policy)
+            .unwrap_or_else(|| description.to_string());
+        manifest["name"] = serde_json::Value::String(name.to_string());
         manifest["description"] = serde_json::Value::String(description);
         fs::write(&path, serde_json::to_string_pretty(&manifest)?)?;
     }
@@ -1039,6 +1073,13 @@ fn repository_slug(cwd: &Path) -> Option<String> {
 
 fn install_doc(config: &Config, repository: Option<String>) -> String {
     let repository = repository.unwrap_or_else(|| "OWNER/REPO".to_string());
+    if let Some(m) = &config.marketplace {
+        let branch = &config.publish.branch;
+        let name = &m.name;
+        return format!(
+            "# Install {name}\n\nAfter the first push, install the generated build from the `{branch}` branch. `skillz-report.json` at the root of that branch lists every plugin and whether it was built or excluded for each target.\n\n- Claude: `claude plugin marketplace add {repository}@{branch}` then `claude plugin install <plugin>@{name}`\n- Codex: `codex plugin marketplace add {repository} --ref {branch}` then `codex plugin add <plugin>@{name}`. Custom agents for Codex are collected in `codex-agents/`; link them into `~/.codex/agents/`.\n"
+        );
+    }
     let install = format!(
         "# Install {}\n\nAfter the first push, install the generated build from the `{}` branch.\n\n- Claude: `claude plugin marketplace add {}@{}` then `claude plugin install {}@{}`\n- Codex: `codex plugin marketplace add {} --ref {}` then `codex plugin add {}@{}`.\n- OpenCode: run `mkdir -p \"$HOME/.config/opencode/plugins\" && git clone --depth 1 --branch {} https://github.com/{}.git \"$HOME/.config/opencode/plugins/{}\"`, then `opencode plugin \"file://$HOME/.config/opencode/plugins/{}\" --global`. OpenCode's Git-package installer currently fails for this class of dependency; the checked-out generated branch is its supported file-plugin input.\n",
         config.plugin().name,
@@ -1068,7 +1109,14 @@ const DEFAULT_ACTION_REF: &str = "v1";
 /// Full commit SHA of dtolnay/rust-toolchain (v1 tag); never a moving ref.
 const DEFAULT_TOOLCHAIN_REF: &str = "d915a31d3cb64096b97269d1c7dd6373c82e7d31";
 
-fn workflow_template(action_ref: &str, toolchain_ref: &str) -> String {
+/// `marketplace` adds a recursive checkout: marketplace plugin sources may be
+/// git submodules.
+fn workflow_template(action_ref: &str, toolchain_ref: &str, marketplace: bool) -> String {
+    let checkout = if marketplace {
+        "actions/checkout@v4\n        with:\n          submodules: recursive"
+    } else {
+        "actions/checkout@v4"
+    };
     format!(
         r#"name: Skillz builds
 on:
@@ -1083,7 +1131,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: {checkout}
       - uses: dtolnay/rust-toolchain@{toolchain_ref}
         with:
           toolchain: stable
@@ -1105,7 +1153,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: {checkout}
       - uses: dtolnay/rust-toolchain@{toolchain_ref}
         with:
           toolchain: stable
@@ -1790,7 +1838,7 @@ mod tests {
     fn workflow_template_has_concurrency_and_pinned_refs() {
         let sha_a = "a".repeat(40);
         let sha_t = "b".repeat(40);
-        let w = workflow_template(&sha_a, &sha_t);
+        let w = workflow_template(&sha_a, &sha_t, false);
         assert!(w.contains("group: skillz-publish"));
         assert!(w.contains("cancel-in-progress: true"));
         assert!(w.contains(&format!("dylanOshima/skillz@{sha_a}")));
@@ -1856,6 +1904,23 @@ mod tests {
         let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
         assert!(wf.contains(sha));
     }
+    #[test]
+    fn refresh_in_marketplace_mode_writes_install_doc_and_recursive_checkout() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("skillz.yaml"), DRO_MARKETPLACE_CONFIG).unwrap();
+        let sha = "c".repeat(40);
+        refresh_in(dir.path(), Some(&sha), None, || bail!("unused")).unwrap();
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/skillz.yml")).unwrap();
+        assert_eq!(wf.matches("submodules: recursive").count(), 2, "{wf}");
+        let doc = fs::read_to_string(dir.path().join("INSTALL.md")).unwrap();
+        assert!(doc.contains("# Install dylanoshimas-skills"), "{doc}");
+        assert!(
+            doc.contains("codex plugin add <plugin>@dylanoshimas-skills"),
+            "{doc}"
+        );
+        assert!(doc.contains("codex-agents/"), "{doc}");
+    }
+
     const DRO_MARKETPLACE_CONFIG: &str = "version: 1\nsource: claude\ntargets: [claude, codex]\nmarketplace:\n  name: dylanoshimas-skills\n  catalog: .claude-plugin/marketplace.json\n  plugins:\n    afk:     { exclude_targets: [codex], reason: \"resumes the Claude CLI after usage-limit reset\" }\n    chronos: { exclude_targets: [codex], reason: \"schedules claude -p and uses CronCreate\" }\npublish:\n  branch: skillz-build\npolicy:\n  unsupported: error\n";
 
     fn marketplace_err(yaml: &str) -> String {
