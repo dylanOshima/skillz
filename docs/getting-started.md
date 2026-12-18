@@ -1,6 +1,8 @@
 # Getting Started (No Rust Background)
 
-This guide assumes you have never used Rust before.
+This guide assumes you have never used Rust before. It walks through building
+`skillz` and onboarding a plugin repository with the four shipped commands:
+`init`, `build`, `publish` and `refresh`.
 
 ## 1. Install prerequisites
 
@@ -12,14 +14,8 @@ rustc --version
 cargo --version
 ```
 
-- Install the agent CLIs you plan to use:
-
-```bash
-codex --version
-claude --version
-```
-
-If one command is missing, you can still use `skillz` with the other agent.
+- Install the agent CLI that owns your plugin source (`claude`, `codex` or
+  `opencode`) if you want to run its tooling locally.
 
 ## 2. Build the project
 
@@ -40,50 +36,61 @@ What this does:
 cargo run -- --help
 ```
 
-You should see commands: `create`, `update`, `delete`, `list`.
+You should see the commands: `init`, `build`, `publish`, `refresh`.
 
-## 4. List existing skills
+## 4. Initialize your plugin repository
 
-```bash
-cargo run -- list
-```
-
-On a fresh setup, this usually shows no skills.
-
-## 5. Create your first skill
+Run this from the root of the plugin repository you want to distribute
+(not from the skillz checkout):
 
 ```bash
-cargo run -- create
+cargo run --manifest-path /path/to/skillz/Cargo.toml -- init --source claude
 ```
 
-During create:
+`--source` is required and names the native harness that owns your source
+files: `claude`, `codex` or `opencode`. `init` writes:
 
-1. You enter a skill name and intent.
-2. `skillz` launches interactive Codex or Claude session.
-3. The agent generates a brief.
-4. `skillz` creates canonical files under your root skill directory.
-5. You choose where to install aliases (Codex, Claude, both, or skip).
+- `skillz.yaml`
+- `.github/workflows/skillz.yml`
+- `INSTALL.md`
+- `.gitignore` entries
 
-## 6. Update a skill
+Review the generated `skillz.yaml` and commit these files. Add `--force` only
+if you intend to overwrite an existing `skillz.yaml` or workflow.
+
+## 5. Build the harness packages
 
 ```bash
-cargo run -- update
+cargo run --manifest-path /path/to/skillz/Cargo.toml -- build
 ```
 
-You pick a skill, describe the change, and the chosen agent edits source files.
-`skillz` then re-syncs installed aliases.
+This renders one package per target into `.skillz/build` by default, along
+with `skillz-report.json` (per-target compatibility and diagnostics) and
+`SHA256SUMS`. With the default `policy.unsupported: error`, any unsupported
+feature fails the build.
 
-## 7. Delete a skill
+## 6. Publish the distribution branch
 
 ```bash
-cargo run -- delete
+cargo run --manifest-path /path/to/skillz/Cargo.toml -- publish --remote origin
 ```
 
-This removes:
+`publish` builds into a temporary directory, commits the generated tree to the
+`skillz-build` branch (configurable via `publish.branch`) and pushes it to the
+named remote. If the push is rejected as non-fast-forward, it re-applies the
+commit onto the new tip, up to 3 attempts. It never force-pushes.
 
-- Canonical source folder
-- Render artifacts
-- Installed aliases
+## 7. Re-pin the workflow (optional)
+
+The generated workflow tracks the floating `v1` tag. To pin it to a specific
+skillz release commit and regenerate `INSTALL.md`:
+
+```bash
+cargo run --manifest-path /path/to/skillz/Cargo.toml -- refresh
+```
+
+`refresh` does not modify `skillz.yaml`. See the command reference for
+`--action-ref` when the GitHub API lookup is not available.
 
 ## 8. Run tests anytime
 
@@ -91,4 +98,5 @@ This removes:
 cargo test
 ```
 
-This validates core behavior like path safety, state persistence, and generation logic.
+This validates core behavior like path safety, config parsing, build output and
+publish logic.
